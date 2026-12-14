@@ -48,8 +48,8 @@ def scaffold_workspace(
 
   Args:
     workspace_dir: The simulation workspace, created if missing.
-    scene_file: Optional scene file the user named; if it exists, the
-      workspace already has a scene and nothing is written.
+    scene_file: Optional scene file the user named; if it exists, the workspace
+      already has a scene and nothing is written.
 
   Returns:
     The names of the files that were written.

@@ -15,7 +15,9 @@
 
 import logging
 import os
+import time
 import traceback
+from typing import Any
 
 from mujoco.studio import app as studio_app
 from mujoco.studio import messages
@@ -73,6 +75,28 @@ class DaemonSimPlugin(plugin.SimPlugin):
     finally:
       self._capture_on_load = prev_capture
 
+  def capture_context(
+      self, event: state.RequestContextSnapshotEvent | None = None
+  ) -> dict[str, Any] | None:
+    """Captures a context snapshot on the simulation thread, or None."""
+    if self.handle.model is None or self.handle.data is None:
+      return None
+    return self._daemon_state.capture_context_snapshot(
+        self.handle.model, self.handle.data, event=event
+    )
+
+  def request_stop(self) -> None:
+    """Asks the simulation loop to stop; callable from any thread."""
+    handle = self._handle
+    if handle is None:
+      return
+    if hasattr(handle, 'request_stop'):
+      handle.request_stop()
+    else:
+      # Fallback for MuJoCo releases before ViewerHandle.request_stop();
+      # close() skips ExitEvent on sim plugins when _is_running is False.
+      handle._is_running = False  # pylint: disable=protected-access
+
   @messages.handler(priority=messages.Priority.CRITICAL)
   def on_load_model(self, event: messages.LoadModelEvent) -> None:
     del event
@@ -112,14 +136,22 @@ class DaemonSimPlugin(plugin.SimPlugin):
   def on_post_step(self, event: messages.PostStepEvent) -> None:
     self._daemon_state.record_trajectory_sample(event.model, event.data)
 
+  @messages.handler(priority=messages.Priority.CRITICAL)
+  def on_run_on_sim_thread(self, event: state.RunOnSimThreadEvent) -> bool:
+    try:
+      event.fn()
+    except Exception:  # pylint: disable=broad-exception-caught
+      # A failed request must not stop the simulation loop.
+      logger.exception('Request from the control server failed.')
+    finally:
+      event.done.set()
+    return True
+
   @messages.handler
   def on_request_context_snapshot(
       self, event: state.RequestContextSnapshotEvent
   ) -> None:
-    if self.handle.model is not None and self.handle.data is not None:
-      self._daemon_state.capture_context_snapshot(
-          self.handle.model, self.handle.data, event=event
-      )
+    self.capture_context(event=event)
 
 
 class DaemonViewerPlugin(plugin.ViewerPlugin):
@@ -135,14 +167,42 @@ class DaemonViewerPlugin(plugin.ViewerPlugin):
     self._compact_ui = compact_ui
     self._app: studio_app.App | None = None
     self._last_ui_key: tuple[int, int, int, float] | None = None
+    self._last_gui_touch_mono: float = 0.0
+
+  def send_to_sim(self, event: messages.Event) -> bool:
+    """Queues `event` for the simulation thread; callable from any thread.
+
+    Args:
+      event: The event to enqueue for the simulation thread.
+
+    Returns:
+      True if queued, or False if the viewer is not running (yet, or any more).
+    """
+    viewer = self._viewer
+    if viewer is None:
+      return False
+    try:
+      viewer.send_to_sim(event)
+    except RuntimeError:  # The viewer has closed.
+      return False
+    return True
 
   @messages.handler(priority=messages.Priority.CRITICAL)
   def on_viewer_init(self, event: plugin.ViewerInitEvent) -> None:
-    port = getattr(event.viewer, 'http_port', 0) or getattr(
-        event.viewer, '_http_port', 0
-    )
+    viewer = event.viewer
+    port = getattr(viewer, 'http_port', 0) or getattr(viewer, '_http_port', 0)
     if port:
       self._daemon_state.set_viewer_http_port(int(port))
+
+    def _count_viewers() -> int:
+      web_srv = getattr(viewer, '_web_server', None)
+      if web_srv is not None:
+        cnt = getattr(web_srv, 'viewer_count', None)
+        if cnt is not None:
+          return int(cnt)
+      return int(getattr(viewer, 'viewer_count', 0) or 0)
+
+    self._daemon_state.set_viewer_client_count_fn(_count_viewers)
 
   @messages.handler(priority=messages.Priority.CRITICAL)
   def on_app_init(self, event: studio_app.InitEvent) -> None:
@@ -154,6 +214,10 @@ class DaemonViewerPlugin(plugin.ViewerPlugin):
   @messages.handler(priority=messages.Priority.LIBRARY)
   def on_build_gui(self, event: messages.BuildGuiEvent) -> None:
     del event
+    now_mono = time.monotonic()
+    if now_mono - self._last_gui_touch_mono >= 1.0:
+      self._last_gui_touch_mono = now_mono
+      self._daemon_state.touch_activity()
     selected_body = -1
     history_idx = 0
     history_size = 0

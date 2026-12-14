@@ -98,7 +98,7 @@ class ViewerPlugin(plugin.ViewerPlugin):
       if changed or height_changed or scale_changed:
         self._send_config()
       if imgui.Button('Drop again'):
-        self._send_config()
+        self.viewer.send_to_sim(messages.ResetEvent())
 
       t = self.telemetry
       if t.settled_at is None:

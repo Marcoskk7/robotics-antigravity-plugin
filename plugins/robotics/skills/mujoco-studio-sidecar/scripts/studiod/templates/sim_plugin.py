@@ -170,6 +170,14 @@ class SimPlugin(plugin.SimPlugin):
     self.settled_at = None
 
   @messages.handler
+  def on_reset(self, event: messages.ResetEvent) -> None:
+    # Episode or pose resets should use ResetEvent (sent from a ViewerPlugin
+    # via viewer.send_to_sim, or dispatched on the sim thread via
+    # handle.dispatch) rather than calling handle.reload().
+    del event
+    self.settled_at = None
+
+  @messages.handler
   def on_hot_reload(self, event: messages.HotReloadEvent) -> None:
     if self in event.plugins:
       self.handle.reload()

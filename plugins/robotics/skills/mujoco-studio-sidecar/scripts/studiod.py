@@ -19,7 +19,8 @@ Launches `mujoco.studio.launch_web` with hot-reload on the simulation scene
 history plugins, and the daemon helpers in `studiod/plugins.py`.
 
 Usage:
-  - In a monorepo workspace: run target `...prod/plugins/robotics:studiod`
+  - In a monorepo workspace: run target
+  `...prod/plugins/robotics:studiod`
   - Standalone Python: `python3 studiod.py --workspace_dir=<dir>` (see `--help`)
 
 This script shares its name with the `studiod/` package next to it. That is
@@ -30,12 +31,15 @@ prefers over a same-named module. When a plugin archive bundler strips empty
 `sys.modules` explicitly so `studiod.py` never shadows `studiod/`.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+import contextlib
 import importlib.util
 import logging
 import os
 import pathlib
+import secrets
 import sys
+import threading
 import time
 import traceback
 import types
@@ -108,6 +112,66 @@ from studiod import state  # pylint: disable=g-import-not-at-top
 
 logger = logging.getLogger(__name__)
 
+_SIDECAR_NOTIFY_TIMEOUT_SEC = 1.5
+# Wait longer than one notification POST can take so any in-flight request
+# finishes or times out before `session_stopped` is sent.
+_SIDECAR_NOTIFIER_CLOSE_TIMEOUT_SEC = _SIDECAR_NOTIFY_TIMEOUT_SEC + 0.5
+
+
+class _SidecarNotifier:
+  """Sends best-effort sidecar notifications off the simulation thread.
+
+  Coalesces repeated notifications of the same event type (latest wins) so a
+  slow or unreachable sidecar neither blocks physics stepping nor builds up an
+  unbounded backlog.
+  """
+
+  def __init__(
+      self,
+      send_fn: Callable[[str, dict[str, Any] | None], bool],
+  ) -> None:
+    self._send_fn = send_fn
+    self._cond = threading.Condition()
+    self._pending: dict[str, dict[str, Any] | None] = {}
+    self._stopped = False
+    self._thread = threading.Thread(
+        target=self._run, name='studiod-sidecar-notify', daemon=True
+    )
+    self._thread.start()
+
+  def enqueue(
+      self, event_type: str, extra: dict[str, Any] | None = None
+  ) -> None:
+    """Queues the latest notification payload for `event_type`."""
+    with self._cond:
+      if self._stopped:
+        return
+      self._pending[event_type] = extra
+      self._cond.notify()
+
+  def close(self, timeout: float = _SIDECAR_NOTIFIER_CLOSE_TIMEOUT_SEC) -> None:
+    """Stops the background worker and drops unsent notifications."""
+    with self._cond:
+      self._stopped = True
+      self._pending.clear()
+      self._cond.notify_all()
+    self._thread.join(timeout=timeout)
+
+  def _run(self) -> None:
+    """Drains coalesced notifications on the background thread."""
+    while True:
+      with self._cond:
+        while not self._pending and not self._stopped:
+          self._cond.wait()
+        if self._stopped:
+          return
+        event_type = next(iter(self._pending))
+        extra = self._pending.pop(event_type)
+      try:
+        self._send_fn(event_type, extra)
+      except Exception:  # pylint: disable=broad-exception-caught
+        logger.debug('Background sidecar notification failed', exc_info=True)
+
 
 def _load_workspace_plugins(
     workspace_dir: pathlib.Path,
@@ -153,138 +217,282 @@ def _load_workspace_plugins(
   return loaded
 
 
+def _resolve_explicit_plugin_paths(
+    plugin_paths: Sequence[str],
+) -> list[pathlib.Path]:
+  """Resolves and validates explicit `--plugins` file paths."""
+  resolved_paths = [
+      pathlib.Path(raw_path).expanduser().resolve() for raw_path in plugin_paths
+  ]
+  for py_path in resolved_paths:
+    if not py_path.is_file():
+      raise FileNotFoundError(f'--plugins path does not exist: {py_path}')
+  return resolved_paths
+
+
+def _load_explicit_plugins(
+    plugin_paths: Sequence[str],
+    daemon_state: state.DaemonState,
+) -> list[plugin.Plugin]:
+  """Loads explicitly passed `--plugins` files without enabling workspace ones."""
+  resolved_paths = _resolve_explicit_plugin_paths(plugin_paths)
+  loaded: list[plugin.Plugin] = []
+  for py_path in resolved_paths:
+    try:
+      loaded.extend(plugin.load_plugins([py_path]))
+    except Exception:  # pylint: disable=broad-exception-caught
+      tb = traceback.format_exc()
+      logger.error('Failed to load explicit plugin %s:\n%s', py_path, tb)
+      print(
+          f'[studiod] Failed to load plugin {py_path}:\n{tb}',
+          flush=True,
+      )
+      daemon_state.record_status('sim_plugin', ok=False, error=tb)
+  return loaded
+
+
 def main(argv: Sequence[str] | None = None) -> None:
   """Runs the studiod WebViewer + control server loop."""
   opts = options.parse_daemon_options(argv)
+  # Validate explicit --plugins paths before touching workspace files,
+  # shutting down a running daemon, or binding background resources.
+  _resolve_explicit_plugin_paths(opts.plugins)
   workspace_dir = discovery.resolve_workspace_dir(opts.workspace_dir)
   if opts.scaffold:
     created = scaffold.scaffold_workspace(workspace_dir, opts.scene_file)
     if created:
-      print(
-          f'[studiod] Scaffolded {created} in {workspace_dir}', flush=True
-      )
+      print(f'[studiod] Scaffolded {created} in {workspace_dir}', flush=True)
 
-  session_paths = discovery.default_session_paths(opts.session_file)
-  discovery.shutdown_previous_daemon_if_running(session_paths)
+  session_id = (
+      discovery.sanitize_session_id(opts.session_id)
+      if opts.session_file
+      else discovery.resolve_session_id(opts.session_id)
+  )
+  session_paths = discovery.default_session_paths(
+      opts.session_file, session_id=session_id
+  )
+  discovery.shutdown_previous_daemon_if_running(
+      session_paths, session_id=session_id
+  )
 
-  handle_ref: list[viewer_handle.ViewerHandle | None] = [None]
-  sim_plugin_ref: list[daemon_plugins.DaemonSimPlugin | None] = [None]
+  instance_id = secrets.token_hex(16)
+  control_token = secrets.token_hex(32)
+  shutdown_event = threading.Event()
   control_port_holder: list[int] = [0]
 
   def _notify_sidecar(
       event_type: str, extra: dict[str, Any] | None = None
-  ) -> None:
-    notify_url = discovery.discover_sidecar_notify_url(
+  ) -> bool:
+    notify_url, notify_token = discovery.discover_sidecar_notify_target(
         opts.sidecar_notify_url, isolated_session=bool(opts.session_file)
     )
     if not notify_url:
-      return
+      return False
     payload: dict[str, Any] = {
         'event': event_type,
+        'session_id': session_id,
+        'instance_id': instance_id,
         'pid': os.getpid(),
         'http_port': daemon_state.wait_for_viewer_http_port(timeout=0.05),
         'control_port': control_port_holder[0],
         'workspace_dir': str(daemon_state.workspace_dir),
+        'workspace_name': daemon_state.workspace_dir.name,
         'runtime_dir': str(daemon_state.runtime_dir),
         'status_file': str(daemon_state.status_file),
         'snapshot_file': str(daemon_state.snapshot_file),
         'scene_source': daemon_state.scene_source_name(),
+        'max_sessions': opts.max_sessions,
     }
     if extra:
       payload.update(extra)
-    discovery.post_json(notify_url, payload, timeout=0.5)
+    # Never transmit control_token over notify POSTs; callers read it from the
+    # 0o600 session file on disk.
+    payload.pop('control_token', None)
+    headers = {'X-Studio-Notify-Token': notify_token} if notify_token else None
+    return discovery.post_json(
+        notify_url,
+        payload,
+        timeout=_SIDECAR_NOTIFY_TIMEOUT_SEC,
+        headers=headers,
+    )
 
-  runtime_dir = state.default_runtime_dir(workspace_dir, opts.runtime_dir)
+  notifier = _SidecarNotifier(_notify_sidecar)
+
+  runtime_dir = state.default_runtime_dir(
+      workspace_dir, opts.runtime_dir, session_id=session_id
+  )
   daemon_state = state.DaemonState(
       workspace_dir=workspace_dir,
       scene_file=opts.scene_file,
       runtime_dir=runtime_dir,
-      on_context_captured=lambda snap: _notify_sidecar(
+      on_context_captured=lambda snap: notifier.enqueue(
           'context_captured', {'timestamp': snap.get('timestamp')}
       ),
-      on_status_changed=lambda status: _notify_sidecar(
+      on_status_changed=lambda status: notifier.enqueue(
           'status_changed', {'ok': status.get('ok', True)}
       ),
+      session_id=session_id,
+      instance_id=instance_id,
+      idle_timeout_sec=opts.idle_timeout_sec,
   )
 
   unsubscribe_hot_reload = state.subscribe_hot_reload_status(
       state.make_hot_reload_status_listener(daemon_state)
   )
 
-  server, actual_control_port = control.start_control_server(
-      daemon_state,
-      handle_ref,
-      sim_plugin_ref,
-      control_port=opts.control_port,
-  )
-  control_port_holder[0] = actual_control_port
-
   daemon_sim_plugin = daemon_plugins.DaemonSimPlugin(daemon_state)
-  sim_plugin_ref[0] = daemon_sim_plugin
   daemon_viewer_plugin = daemon_plugins.DaemonViewerPlugin(
       daemon_state, compact_ui=opts.compact_ui
   )
-  user_plugins = _load_workspace_plugins(
-      workspace_dir,
+
+  server, actual_control_port = control.start_control_server(
       daemon_state,
-      trust_workspace_plugins=opts.trust_workspace_plugins,
+      daemon_sim_plugin,
+      daemon_viewer_plugin.send_to_sim,
+      control_token=control_token,
+      control_port=opts.control_port,
+      shutdown_event=shutdown_event,
   )
-  hot_reload_spec = ','.join(
-      ['model', *(type(p).__name__ for p in user_plugins)]
-  )
-  config = viewer_protocol.ViewerConfig(
-      title='MuJoCo Studio',
-      gfx='web',
-      http_port=opts.http_port,
-      open_browser=opts.open_browser,
-      hot_reload=hot_reload_spec,
-  )
-  app_config = studio_app.Config(
-      show_options=not opts.compact_ui,
-      show_inspector=not opts.compact_ui,
-  )
+  control_port_holder[0] = actual_control_port
+  prev_workspace_env = os.environ.get('MUJOCO_STUDIO_WORKSPACE_DIR')
   session_published = False
+  watchdog_thread: threading.Thread | None = None
+  watchdog_stop = threading.Event()
 
   try:
-    with launch_web.launch(
-        config,
-        plugins=[
-            studio_app.App(app_config),
-            daemon_viewer_plugin,
-            daemon_sim_plugin,
-            step_control.StepControl(),
-            sim_history.SimHistory(),
-            *user_plugins,
-        ],
-    ) as handle:
-      handle_ref[0] = handle
-      viewer_http_port = daemon_state.wait_for_viewer_http_port(
-          timeout=10.0, is_alive_fn=handle.is_running
-      )
-      if not handle.is_running() or viewer_http_port <= 0:
-        raise RuntimeError(
-            'WebViewer failed to start or bind an HTTP port '
-            f'(is_running={handle.is_running()}, '
-            f'http_port={viewer_http_port}).'
+    os.environ['MUJOCO_STUDIO_WORKSPACE_DIR'] = str(workspace_dir)
+    user_plugins = _load_workspace_plugins(
+        workspace_dir,
+        daemon_state,
+        trust_workspace_plugins=opts.trust_workspace_plugins,
+    )
+    extra_plugins = _load_explicit_plugins(opts.plugins, daemon_state)
+    all_user_plugins = [*user_plugins, *extra_plugins]
+    hot_reload_spec = ','.join(
+        ['model', *(type(p).__name__ for p in all_user_plugins)]
+    )
+    app_config = studio_app.Config(
+        show_options=not opts.compact_ui,
+        show_inspector=not opts.compact_ui,
+    )
+    # WebViewer scans a 20-port 8080..8099 window when `http_port=0`. Probe an
+    # OS ephemeral port matching WebViewer's bind family when `--http_port=0`,
+    # retrying once with a fresh ephemeral port on TOCTOU collision and falling
+    # back to `http_port=0` on the final attempt.
+    max_launch_attempts = 1 if opts.http_port > 0 else 3
+    with contextlib.ExitStack() as stack:
+      handle = None
+      viewer_http_port = 0
+      last_launch_err: Exception | None = None
+      for idx in range(max_launch_attempts):
+        if shutdown_event.is_set():
+          break
+        daemon_state.reset_viewer_http_port()
+        if opts.http_port > 0:
+          candidate_port = opts.http_port
+        elif idx < max_launch_attempts - 1:
+          candidate_port = discovery.allocate_free_port()
+        else:
+          candidate_port = 0
+        config = viewer_protocol.ViewerConfig(
+            title='MuJoCo Studio',
+            gfx='web',
+            http_port=candidate_port,
+            open_browser=opts.open_browser,
+            hot_reload=hot_reload_spec,
         )
+        bound_http_port = 0
+        try:
+          with contextlib.ExitStack() as attempt_stack:
+            candidate_handle = attempt_stack.enter_context(
+                launch_web.launch(
+                    config,
+                    plugins=[
+                        studio_app.App(app_config),
+                        daemon_viewer_plugin,
+                        daemon_sim_plugin,
+                        step_control.StepControl(),
+                        sim_history.SimHistory(),
+                        *all_user_plugins,
+                    ],
+                )
+            )
+            bound_http_port = daemon_state.wait_for_viewer_http_port(
+                timeout=10.0, is_alive_fn=candidate_handle.is_running
+            )
+            if shutdown_event.is_set():
+              break
+            if not candidate_handle.is_running() or bound_http_port <= 0:
+              raise RuntimeError(
+                  'WebViewer failed to start or bind an HTTP port '
+                  f'(is_running={candidate_handle.is_running()}, '
+                  f'http_port={bound_http_port}).'
+              )
+            stack.push(attempt_stack.pop_all())
+            handle = candidate_handle
+            viewer_http_port = bound_http_port
+            break
+        except RuntimeError as exc:
+          if shutdown_event.is_set():
+            break
+          last_launch_err = exc
+          is_last = idx == max_launch_attempts - 1
+          if is_last or opts.http_port > 0 or bound_http_port > 0:
+            raise
+      if shutdown_event.is_set():
+        return
+      if handle is None:
+        raise last_launch_err or RuntimeError('WebViewer failed to start.')
+
+      if shutdown_event.is_set():
+        daemon_sim_plugin.request_stop()
       session_payload = {
+          'session_id': session_id,
+          'instance_id': instance_id,
           'pid': os.getpid(),
           'http_port': viewer_http_port,
           'control_port': actual_control_port,
+          'control_token': control_token,
           'workspace_dir': str(daemon_state.workspace_dir),
+          'workspace_name': daemon_state.workspace_dir.name,
           'runtime_dir': str(daemon_state.runtime_dir),
           'status_file': str(daemon_state.status_file),
           'snapshot_file': str(daemon_state.snapshot_file),
           'scene_source': daemon_state.scene_source_name(),
           'started_at': time.time(),
+          'idle_timeout_sec': opts.idle_timeout_sec,
+          'max_sessions': opts.max_sessions,
           'auto_open_pane': True,
       }
       discovery.write_session_files(session_paths, session_payload)
       session_published = True
-      _notify_sidecar('session_started', session_payload)
+      notify_payload = {
+          k: v for k, v in session_payload.items() if k != 'control_token'
+      }
+      notified_sidecar = _notify_sidecar('session_started', notify_payload)
+      if (
+          not notified_sidecar
+          and opts.max_sessions > 0
+          and session_id
+          and not opts.session_file
+          and opts.headless_test_steps <= 0
+      ):
+        discovery.enforce_max_sessions(
+            opts.max_sessions, current_session_id=session_id
+        )
+      if opts.idle_timeout_sec > 0.0 and opts.headless_test_steps <= 0:
+        watchdog_thread, _ = control.start_idle_watchdog(
+            daemon_state,
+            daemon_sim_plugin,
+            opts.idle_timeout_sec,
+            shutdown_event=shutdown_event,
+            stop_event=watchdog_stop,
+        )
+      session_label = f' Session={session_id}' if session_id else ''
       print(
           f'[studiod] Ready: WebViewer=http://127.0.0.1:{viewer_http_port}'
           f' Control=http://127.0.0.1:{actual_control_port}'
+          f'{session_label}'
           f' Workspace={daemon_state.workspace_dir}'
           f' Runtime={daemon_state.runtime_dir}',
           flush=True,
@@ -298,6 +506,11 @@ def main(argv: Sequence[str] | None = None) -> None:
       else:
         viewer_handle.run_sim_loop(handle)
   finally:
+    shutdown_event.set()
+    watchdog_stop.set()
+    if watchdog_thread is not None:
+      watchdog_thread.join(timeout=1.0)
+    notifier.close()
     if session_published:
       if not opts.session_file or opts.headless_test_steps <= 0:
         discovery.remove_session_files(session_paths, pid=os.getpid())
@@ -308,6 +521,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     unsubscribe_hot_reload()
     server.shutdown()
     server.server_close()
+    if prev_workspace_env is None:
+      os.environ.pop('MUJOCO_STUDIO_WORKSPACE_DIR', None)
+    else:
+      os.environ['MUJOCO_STUDIO_WORKSPACE_DIR'] = prev_workspace_env
 
 
 if __name__ == '__main__':

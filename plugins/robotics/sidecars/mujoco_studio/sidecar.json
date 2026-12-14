@@ -5,6 +5,12 @@
   "display_name": "MuJoCo Studio",
   "description": "Live 3D MuJoCo Studio Web viewer and simulation context bridge.",
   "has_web_ui": true,
+  "sandbox": {
+    "allowed_http_hosts": [],
+    "allowed_rpcs": [],
+    "read_only_paths": [],
+    "read_write_paths": []
+  },
   "ui_config": {
     "display_name": "MuJoCo Studio",
     "views": [

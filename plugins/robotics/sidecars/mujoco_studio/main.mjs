@@ -34,8 +34,8 @@
  *     Antigravity's `plugin://` inside an `https://` workbench where Chromium
  *     blocks `ws://` Mixed Content), replacing a page's stale tunnel when it
  *     reconnects with the same `?sid=` so a reloaded pane reclaims control.
- *   - Exposes `/_studio/status`, `/_studio/context`, `/_studio/context/capture`,
- *     `/_studio/reload`, and `/_studio/notify`.
+ *   - Exposes `/_studio/status`, `/_studio/sessions`, `/_studio/context`,
+ *     `/_studio/context/capture`, `/_studio/reload`, and `/_studio/notify`.
  */
 
 import crypto from 'node:crypto';
@@ -50,13 +50,63 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const STANDBY_HTML_PATH = path.join(__dirname, 'standby.html');
+const DEFAULT_MAX_SESSIONS = 6;
+const MAX_JSON_BODY_BYTES = 1 * 1024 * 1024;
+const MAX_WS_POLL_BODY_BYTES = 64 * 1024;
+const MAX_WS_SEND_BODY_BYTES = 1 * 1024 * 1024;
+const MAX_WS_DROP_BODY_BYTES = 64 * 1024 * 1024 + 1024;
+const MAX_HTML_PROXY_BYTES = 16 * 1024 * 1024;
+const MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
+const MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024;
+// RFC 6455 section 4.1 / RFC 9110 HTTP token characters.
+const WS_PROTOCOL_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-// Strip sidecar gateway auth query params before forwarding to web_server.py
-// so valueless query strings like `/model?total_bytes` match `query_string == "total_bytes"`.
+class PayloadTooLargeError extends Error {
+  /**
+   * @param {number} maxBytes
+   */
+  constructor(maxBytes) {
+    super(`Request body exceeds ${maxBytes} bytes`);
+    this.code = 'PAYLOAD_TOO_LARGE';
+    this.statusCode = 413;
+  }
+}
+
+function resolvePositiveByteLimit(raw, fallback) {
+  if (raw === undefined || raw === null) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * Resolves the maximum number of concurrent per-conversation Studio sessions
+ * before LRU eviction of inactive daemons (`0` disables the cap).
+ * @param {!Object=} options
+ * @return {number}
+ */
+function resolveMaxSessions(options = {}) {
+  if (
+    options &&
+    options.maxSessions !== undefined &&
+    options.maxSessions !== null
+  ) {
+    const n = Number(options.maxSessions);
+    return Number.isInteger(n) && n >= 0 ? n : DEFAULT_MAX_SESSIONS;
+  }
+  const envRaw = String(process.env.MUJOCO_STUDIO_MAX_SESSIONS || '').trim();
+  if (!envRaw) return DEFAULT_MAX_SESSIONS;
+  const parsed = Number(envRaw);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_MAX_SESSIONS;
+}
+
+// Strip sidecar gateway auth and session routing query params before forwarding
+// to web_server.py so valueless query strings like `/model?total_bytes` match
+// `query_string == "total_bytes"`.
 const STRIPPED_QUERY_PARAMS = new Set([
   'token',
   '_sidecar_token',
   'conversationId',
+  'session',
 ]);
 
 // Strip cross-origin isolation headers on the AuxPane proxy hop so non-isolated
@@ -73,6 +123,131 @@ function sanitizeUidTag(raw) {
     .toLowerCase()
     .replace(/[^a-z0-9_.-]/g, '_');
   return cleaned || 'default';
+}
+
+const WINDOWS_RESERVED_STEMS = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+]);
+
+/**
+ * Sanitizes a conversation/session ID for safe use as a map key and filename.
+ * Maps empty or `'default'` values to `''` (the legacy default session slot).
+ * @param {string=} raw
+ * @return {string}
+ */
+export function sanitizeSessionId(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  let cleaned = trimmed
+    .replace(/[^a-zA-Z0-9_.-]/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 128);
+  if (!cleaned || cleaned.toLowerCase() === 'default') return '';
+  const stem = cleaned.split('.')[0].toLowerCase();
+  if (WINDOWS_RESERVED_STEMS.has(stem)) {
+    cleaned = `s_${cleaned}`.slice(0, 128);
+  }
+  return cleaned;
+}
+
+/**
+ * Parses a valid TCP port number (`1..65535`), returning `0` otherwise.
+ * @param {*} raw
+ * @return {number}
+ */
+function parseValidPort(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : 0;
+}
+
+/**
+ * Returns `raw` if it is a safe header-compatible control token string, or `''`.
+ * @param {*} raw
+ * @return {string}
+ */
+function sanitizeControlToken(raw) {
+  if (typeof raw !== 'string') return '';
+  if (raw.length === 0 || raw.length > 256) return '';
+  if (/[\r\n\0]/.test(raw)) return '';
+  return raw;
+}
+
+/**
+ * Returns true if `pid` appears to be a live process owned by the current user.
+ * @param {number} pid
+ * @return {boolean}
+ */
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Detects whether this Node process runs inside an isolated Linux PID
+ * namespace (e.g. a sandboxed sidecar where host `studiod.py` PIDs are not
+ * visible to `process.kill(pid, 0)`).
+ * @return {boolean}
+ */
+function isInIsolatedPidNamespace() {
+  if (process.platform !== 'linux') return false;
+  if (process.pid === 1) return true;
+  if (typeof process.getuid !== 'function') return false;
+  const uid = process.getuid();
+  if (uid <= 0) return false;
+  try {
+    return fs.statSync('/proc/1').uid === uid;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Validates via `lstat` that `targetPath` is not a symlink, matches
+ * `expectDir`, and (on POSIX) is owned by the current user and not
+ * group/world-writable.
+ * @param {string} targetPath
+ * @param {boolean} expectDir
+ * @return {boolean}
+ */
+function isSafeOwnedPath(targetPath, expectDir) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    if (st.isSymbolicLink()) return false;
+    if (expectDir ? !st.isDirectory() : !st.isFile()) return false;
+    if (typeof process.getuid === 'function') {
+      if (st.uid !== process.getuid()) return false;
+      if ((st.mode & 0o022) !== 0) return false;
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function safeOsUsername() {
@@ -184,6 +359,42 @@ export function getCandidateSessionPaths() {
 }
 
 /**
+ * Candidate directories where per-conversation `studiod.py` daemons write
+ * `<session_id>.json` files.
+ * @param {!Object=} options
+ * @return {!Array<string>}
+ */
+export function getCandidateSessionDirs(options = {}) {
+  if (options && options.sessionDirs !== undefined) {
+    return Array.isArray(options.sessionDirs) ? options.sessionDirs : [];
+  }
+  // When a caller/test explicitly isolates legacy sessionPaths or
+  // MUJOCO_STUDIO_SESSION_FILE without setting sessionDirs/SESSIONS_DIR,
+  // avoid scanning real per-user host session directories.
+  if (options && options.sessionPaths !== undefined) {
+    return [];
+  }
+  if (process.env.MUJOCO_STUDIO_SESSIONS_DIR) {
+    return [process.env.MUJOCO_STUDIO_SESSIONS_DIR];
+  }
+  if (process.env.MUJOCO_STUDIO_SESSION_FILE) {
+    return [];
+  }
+  const dirs = [];
+  if (process.env.PLUGIN_DATA) {
+    dirs.push(path.join(process.env.PLUGIN_DATA, 'sessions'));
+  }
+  if (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+    dirs.push(path.join(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, 'sessions'));
+  }
+  const tmpDir = os.tmpdir();
+  for (const tag of getCandidateUidTags()) {
+    appendSharedTmpPaths(dirs, tmpDir, `mujoco_studio_sessions_${tag}`);
+  }
+  return dirs;
+}
+
+/**
  * Candidate paths where `main.mjs` publishes its sidecar info for `studiod.py`.
  * @param {!Object=} options
  * @return {!Array<string>}
@@ -209,6 +420,123 @@ export function getSidecarInfoPaths(options = {}) {
     appendSharedTmpPaths(paths, tmpDir, `mujoco_studio_sidecar_${tag}.json`);
   }
   return paths;
+}
+
+/**
+ * Candidate runtime directory roots where `studiod.py` writes
+ * `latest_snapshot.json` (mirrors `studiod/state.py:default_runtime_dir`).
+ * @param {!Object=} options
+ * @return {!Array<string>}
+ */
+export function getExpectedRuntimeRoots(options = {}) {
+  if (options && options.allowedRuntimeDirs !== undefined) {
+    return Array.isArray(options.allowedRuntimeDirs)
+      ? options.allowedRuntimeDirs.filter(
+          (d) => typeof d === 'string' && d.length > 0,
+        )
+      : [];
+  }
+  const roots = [];
+  if (process.env.MUJOCO_STUDIO_RUNTIME_DIR) {
+    roots.push(process.env.MUJOCO_STUDIO_RUNTIME_DIR);
+  }
+  if (process.env.PLUGIN_DATA) {
+    roots.push(path.join(process.env.PLUGIN_DATA, 'workspaces'));
+  }
+  if (process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+    roots.push(
+      path.join(process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, 'workspaces'),
+    );
+  }
+  const tmpDir = os.tmpdir();
+  for (const tag of getCandidateUidTags()) {
+    appendSharedTmpPaths(roots, tmpDir, `mujoco_studio_${tag}`);
+  }
+  return roots;
+}
+
+function isPathWithinRoot(candidatePath, rootPath) {
+  let normCandidate = path.resolve(candidatePath);
+  let normRoot = path.resolve(rootPath);
+  if (process.platform === 'win32') {
+    normCandidate = normCandidate.toLowerCase();
+    normRoot = normRoot.toLowerCase();
+  }
+  const rel = path.relative(normRoot, normCandidate);
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
+}
+
+/**
+ * Reads a `latest_snapshot.json` fallback file only if it is an owned,
+ * non-symlink regular file strictly contained inside one of `allowedRoots`.
+ * @param {*} snapPath
+ * @param {!Array<string>} allowedRoots
+ * @param {number=} maxBytes
+ * @return {?Object}
+ */
+function readSafeSnapshotJson(
+  snapPath,
+  allowedRoots,
+  maxBytes = MAX_SNAPSHOT_BYTES,
+) {
+  if (
+    typeof snapPath !== 'string' ||
+    snapPath.length === 0 ||
+    snapPath.includes('\0')
+  ) {
+    return null;
+  }
+  if (!path.isAbsolute(snapPath)) return null;
+  if (path.basename(snapPath) !== 'latest_snapshot.json') return null;
+  if (!isSafeOwnedPath(snapPath, false)) return null;
+  let realSnap;
+  try {
+    realSnap = fs.realpathSync(snapPath);
+  } catch (_) {
+    return null;
+  }
+  if (path.basename(realSnap) !== 'latest_snapshot.json') return null;
+  if (!isSafeOwnedPath(path.dirname(realSnap), true)) return null;
+  let contained = false;
+  for (const root of allowedRoots) {
+    try {
+      const realRoot = fs.realpathSync(root);
+      if (isPathWithinRoot(realSnap, realRoot)) {
+        contained = true;
+        break;
+      }
+    } catch (_) {}
+  }
+  if (!contained) return null;
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fd = -1;
+  try {
+    fd = fs.openSync(realSnap, openFlags);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    if (typeof process.getuid === 'function') {
+      if (st.uid !== process.getuid()) return null;
+      if ((st.mode & 0o022) !== 0) return null;
+    }
+    const raw = fs.readFileSync(fd, 'utf-8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : null;
+  } catch (_) {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch (_) {}
+    }
+  }
 }
 
 /**
@@ -331,19 +659,33 @@ export function stripWasmSharedMemoryFlag(input) {
  * `-pthread` `web_client.wasm` builds run cleanly in non-`crossOriginIsolated`
  * AuxPane iframes.
  * @param {string=} serverToken
+ * @param {string=} serverSession
+ * @param {boolean=} serverExplicitSession
  * @return {string}
  */
-function buildClientBridgeScript(serverToken = '') {
+function buildClientBridgeScript(
+  serverToken = '',
+  serverSession = '',
+  serverExplicitSession = false,
+) {
   const preloadSrc = serverToken
     ? `/preload.js?token=${encodeURIComponent(serverToken)}`
     : '/preload.js';
+  const effectiveSession =
+    serverSession || (serverExplicitSession ? 'default' : '');
   const fallbackTokenLiteral = JSON.stringify(serverToken || '');
+  const fallbackSessionLiteral = JSON.stringify(effectiveSession);
+  const fallbackExplicitLiteral = serverExplicitSession ? 'true' : 'false';
   return `
 <script src="${preloadSrc}"></script>
 <script>
 (function() {
   const params = new URLSearchParams(window.location.search);
   const token = params.get('token') || params.get('_sidecar_token') || ${fallbackTokenLiteral} || '';
+  const explicitSession = params.get('session') || (${fallbackExplicitLiteral} ? ${fallbackSessionLiteral} : '');
+  const convId = params.get('conversationId') || (!${fallbackExplicitLiteral} ? ${fallbackSessionLiteral} : '');
+  const sessionParamName = explicitSession ? 'session' : (convId ? 'conversationId' : '');
+  const sessionParamVal = explicitSession || convId || '';
   const isCustomScheme =
     window.location.protocol !== 'http:' && window.location.protocol !== 'https:';
 
@@ -391,23 +733,40 @@ function buildClientBridgeScript(serverToken = '') {
   function appendToken(rawUrl) {
     if (typeof rawUrl !== 'string') return rawUrl;
     rawUrl = normalizeCustomSchemeUrl(rawUrl);
-    if (!token) return rawUrl;
+    if (!token && !sessionParamVal) return rawUrl;
     try {
       const resolved = new URL(rawUrl, window.location.href);
       // Compare host rather than origin so ws:// and wss:// URLs targeting the
-      // same host (window.location.host) also receive the gateway token.
+      // same host (window.location.host) also receive gateway auth & session params.
       if (resolved.host !== window.location.host && !rawUrl.startsWith('/')) {
         return rawUrl;
       }
-      if (resolved.searchParams.has('token') || resolved.searchParams.has('_sidecar_token')) {
-        return rawUrl;
+      const additions = [];
+      if (
+        token &&
+        !resolved.searchParams.has('token') &&
+        !resolved.searchParams.has('_sidecar_token')
+      ) {
+        additions.push('token=' + encodeURIComponent(token));
       }
-      const encodedToken = 'token=' + encodeURIComponent(token);
+      const skipSession =
+        resolved.pathname === '/_studio/ws/prime' ||
+        resolved.pathname === '/preload.js';
+      if (
+        !skipSession &&
+        sessionParamName &&
+        sessionParamVal &&
+        !resolved.searchParams.has('session') &&
+        !resolved.searchParams.has('conversationId')
+      ) {
+        additions.push(sessionParamName + '=' + encodeURIComponent(sessionParamVal));
+      }
+      if (additions.length === 0) return rawUrl;
       const hashIdx = rawUrl.indexOf('#');
       const basePart = hashIdx === -1 ? rawUrl : rawUrl.slice(0, hashIdx);
       const hashPart = hashIdx === -1 ? '' : rawUrl.slice(hashIdx);
       const sep = basePart.includes('?') ? '&' : '?';
-      return basePart + sep + encodedToken + hashPart;
+      return basePart + sep + additions.join('&') + hashPart;
     } catch (_) {
       return rawUrl;
     }
@@ -479,6 +838,8 @@ function buildClientBridgeScript(serverToken = '') {
             body: JSON.stringify({
               target: targetPath,
               protocols: protocols === undefined ? null : protocols,
+              session: explicitSession || undefined,
+              conversationId: convId || undefined,
             }),
             cache: 'no-store',
           });
@@ -1048,6 +1409,10 @@ function buildClientBridgeScript(serverToken = '') {
         window.location.reload();
       }
       if (msg.pid) currentPid = msg.pid;
+    } else if (msg.event === 'session_stopped') {
+      if (currentPid !== null) {
+        window.location.reload();
+      }
     } else if (msg.event === 'context_captured') {
       showCapturedContextToast();
     }
@@ -1081,6 +1446,14 @@ function buildClientBridgeScript(serverToken = '') {
           if (data && typeof data === 'object') {
             if (currentPid === null && data.state && data.state.pid) {
               currentPid = data.state.pid;
+            } else if (
+              currentPid !== null &&
+              data.state &&
+              ((data.state.pid && data.state.pid !== currentPid) ||
+                !data.state.http_port)
+            ) {
+              window.location.reload();
+              return;
             }
             if (typeof data.seq === 'number') {
               sinceSeq = data.seq;
@@ -1098,6 +1471,60 @@ function buildClientBridgeScript(serverToken = '') {
     const evPollTimer = setInterval(pollStudioEvents, 1000);
     if (evPollTimer && typeof evPollTimer.unref === 'function') {
       evPollTimer.unref();
+    }
+  }
+  if (explicitSession && convId && explicitSession !== convId) {
+    const mountReturnPill = function() {
+      if (document.getElementById('__mj_studio_session_pill')) return;
+      const pill = document.createElement('div');
+      pill.id = '__mj_studio_session_pill';
+      pill.style.cssText = [
+        'position:fixed',
+        'right:12px',
+        'bottom:12px',
+        'z-index:2147483646',
+        'background:rgba(22,27,34,0.88)',
+        'color:#e6edf3',
+        'border:1px solid #30363d',
+        'border-radius:999px',
+        'padding:4px 10px',
+        'display:flex',
+        'align-items:center',
+        'gap:8px',
+        'font:11px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
+      ].join(';');
+      const label = document.createElement('span');
+      label.textContent = 'Viewing: ' + explicitSession.slice(0, 12);
+      const backBtn = document.createElement('button');
+      backBtn.type = 'button';
+      backBtn.textContent = 'This chat';
+      backBtn.style.cssText = [
+        'background:#58a6ff',
+        'color:#0d1117',
+        'border:none',
+        'border-radius:999px',
+        'padding:2px 8px',
+        'font-size:11px',
+        'font-weight:600',
+        'cursor:pointer',
+      ].join(';');
+      backBtn.onclick = function() {
+        const next = new URLSearchParams(window.location.search);
+        next.delete('session');
+        if (token && !next.get('token') && !next.get('_sidecar_token')) {
+          next.set('token', token);
+        }
+        next.set('conversationId', convId);
+        window.location.href = '/?' + next.toString();
+      };
+      pill.appendChild(label);
+      pill.appendChild(backBtn);
+      (document.body || document.documentElement).appendChild(pill);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', mountReturnPill);
+    } else {
+      mountReturnPill();
     }
   }
 })();
@@ -1230,13 +1657,30 @@ export function stripSidecarAuthParams(rawUrl) {
  * blocked.
  * @param {string} html
  * @param {string=} serverToken
+ * @param {string=} serverSession
+ * @param {boolean=} serverExplicitSession
  * @return {string}
  */
-export function injectClientBridgeIntoHtml(html, serverToken = '') {
+export function injectClientBridgeIntoHtml(
+  html,
+  serverToken = '',
+  serverSession = '',
+  serverExplicitSession = false,
+) {
   if (html.includes('/preload.js')) {
     return html;
   }
-  const qs = serverToken ? `?token=${encodeURIComponent(serverToken)}` : '';
+  const qsParts = [];
+  if (serverToken) {
+    qsParts.push(`token=${encodeURIComponent(serverToken)}`);
+  }
+  const effectiveSession =
+    serverSession || (serverExplicitSession ? 'default' : '');
+  if (effectiveSession) {
+    const paramName = serverExplicitSession ? 'session' : 'conversationId';
+    qsParts.push(`${paramName}=${encodeURIComponent(effectiveSession)}`);
+  }
+  const qs = qsParts.length > 0 ? `?${qsParts.join('&')}` : '';
   let transformed = html;
   if (qs) {
     transformed = transformed.replace(
@@ -1251,7 +1695,11 @@ export function injectClientBridgeIntoHtml(html, serverToken = '') {
       return buildVisibilityGatedWebClientScript(`web_client.js${suffix}`);
     },
   );
-  const bridgeScript = buildClientBridgeScript(serverToken);
+  const bridgeScript = buildClientBridgeScript(
+    serverToken,
+    serverSession,
+    serverExplicitSession,
+  );
   const headMatch = transformed.match(/<head[^>]*>/i);
   if (headMatch && headMatch.index !== undefined) {
     const insertPos = headMatch.index + headMatch[0].length;
@@ -1265,19 +1713,96 @@ export function injectClientBridgeIntoHtml(html, serverToken = '') {
 }
 
 /**
- * Keys a WebSocket tunnel by path and Studio session id (`?sid=`), so a page
- * that reloads replaces its own stale tunnel. Returns null without a sid.
+ * Keys a WebSocket tunnel by target port, path, and Studio session id (`?sid=`),
+ * so a page that reloads replaces its own stale tunnel without interfering with
+ * tunnels connected to other sessions' daemons. Returns null without a sid.
  * @param {string} cleanPath
+ * @param {number=} targetPort
  * @return {?string}
  */
-export function tunnelKeyFor(cleanPath) {
+export function tunnelKeyFor(cleanPath, targetPort = 0) {
   try {
     const url = new URL(cleanPath, 'http://127.0.0.1');
     const sid = url.searchParams.get('sid');
-    return sid ? `${url.pathname}?sid=${sid}` : null;
+    if (!sid) return null;
+    const prefix = targetPort > 0 ? `${targetPort}:` : '';
+    return `${prefix}${url.pathname}?sid=${sid}`;
   } catch (_) {
     return null;
   }
+}
+
+/**
+ * Extracts the requested session key and whether it was an explicit `?session=`
+ * override from request body, query params, or same-host `Referer` URL.
+ * @param {!http.IncomingMessage} req
+ * @param {!Object=} body
+ * @return {{sessionKey: string, explicit: boolean, rawSession: string}}
+ */
+export function extractRequestSession(req, body = null) {
+  if (body && typeof body === 'object') {
+    if (typeof body.session === 'string' && body.session.trim()) {
+      return {
+        sessionKey: sanitizeSessionId(body.session),
+        explicit: true,
+        rawSession: body.session.trim(),
+      };
+    }
+    if (typeof body.conversationId === 'string' && body.conversationId.trim()) {
+      return {
+        sessionKey: sanitizeSessionId(body.conversationId),
+        explicit: false,
+        rawSession: body.conversationId.trim(),
+      };
+    }
+  }
+  try {
+    const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+    const explicitParam = parsed.searchParams.get('session');
+    if (explicitParam !== null && explicitParam.trim() !== '') {
+      return {
+        sessionKey: sanitizeSessionId(explicitParam),
+        explicit: true,
+        rawSession: explicitParam.trim(),
+      };
+    }
+    const convParam = parsed.searchParams.get('conversationId');
+    if (convParam !== null && convParam.trim() !== '') {
+      return {
+        sessionKey: sanitizeSessionId(convParam),
+        explicit: false,
+        rawSession: convParam.trim(),
+      };
+    }
+  } catch (_) {}
+
+  const referer = req.headers && req.headers.referer;
+  if (typeof referer === 'string' && referer) {
+    try {
+      const refUrl = new URL(referer);
+      const reqHost = req.headers && req.headers.host;
+      if (reqHost && refUrl.host === String(reqHost).toLowerCase()) {
+        const refExplicit = refUrl.searchParams.get('session');
+        if (refExplicit !== null && refExplicit.trim() !== '') {
+          return {
+            sessionKey: sanitizeSessionId(refExplicit),
+            explicit: true,
+            rawSession: refExplicit.trim(),
+          };
+        }
+        const refConv = refUrl.searchParams.get('conversationId');
+        if (refConv !== null && refConv.trim() !== '') {
+          return {
+            sessionKey: sanitizeSessionId(refConv),
+            explicit: false,
+            rawSession: refConv.trim(),
+          };
+        }
+      }
+    } catch (_) {}
+  }
+
+  return { sessionKey: '', explicit: false, rawSession: '' };
 }
 
 /**
@@ -1347,40 +1872,145 @@ function verifySidecarAuth(req, expectedToken) {
 }
 
 /**
- * Reads JSON body from an HTTP request.
- * @param {!http.IncomingMessage} req
- * @return {!Promise<!Object>}
+ * Returns true if `rawHost` is absent or specifies a loopback hostname.
+ * @param {*} rawHost
+ * @return {boolean}
  */
-function readJsonBody(req) {
-  return new Promise((resolve) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      if (chunks.length === 0) {
-        resolve({});
-        return;
-      }
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf-8')));
-      } catch (_) {
-        resolve({});
-      }
-    });
-    req.on('error', () => resolve({}));
-  });
+function isLoopbackHostHeader(rawHost) {
+  const trimmed = String(rawHost || '').trim();
+  if (!trimmed) return true;
+  if (/[@/\\?#\s]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === '127.0.0.1' || host === 'localhost' || host === '[::1]';
+  } catch (_) {
+    return false;
+  }
 }
 
 /**
- * Reads raw binary body from an HTTP request.
+ * Validates that an HTTP request-target starts with `/` and has no control or
+ * whitespace characters.
+ * @param {*} targetPath
+ * @return {boolean}
+ */
+function isSafeHttpRequestTarget(targetPath) {
+  return (
+    typeof targetPath === 'string' &&
+    targetPath.startsWith('/') &&
+    !/[\r\n\0\s]/.test(targetPath)
+  );
+}
+
+/**
+ * Validates WebSocket subprotocol entries against RFC 6455 token characters.
+ * @param {*} protocols
+ * @return {{ok: boolean, list: !Array<string>}}
+ */
+function validateWsProtocols(protocols) {
+  if (protocols === undefined || protocols === null || protocols === '') {
+    return { ok: true, list: [] };
+  }
+  const items =
+    typeof protocols === 'string'
+      ? [protocols]
+      : Array.isArray(protocols)
+        ? protocols
+        : null;
+  if (!items || items.length > 32) {
+    return { ok: false, list: [] };
+  }
+  const seen = new Set();
+  const list = [];
+  for (const item of items) {
+    if (
+      typeof item !== 'string' ||
+      item.length === 0 ||
+      item.length > 256 ||
+      !WS_PROTOCOL_TOKEN_RE.test(item) ||
+      seen.has(item)
+    ) {
+      return { ok: false, list: [] };
+    }
+    seen.add(item);
+    list.push(item);
+  }
+  return { ok: true, list };
+}
+
+/**
+ * Reads a JSON object body from an HTTP request with a strict byte cap.
+ * Rejects with `PayloadTooLargeError` when the body exceeds `maxBytes`.
  * @param {!http.IncomingMessage} req
+ * @param {number=} maxBytes
+ * @return {!Promise<!Object>}
+ */
+async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  const raw = await readRawBody(req, maxBytes);
+  if (raw.length === 0) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw.toString('utf-8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed
+      : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+/**
+ * Reads a raw binary body from an HTTP request with a strict byte cap.
+ * Rejects with `PayloadTooLargeError` when the body exceeds `maxBytes`.
+ * @param {!http.IncomingMessage} req
+ * @param {number=} maxBytes
  * @return {!Promise<!Buffer>}
  */
-function readRawBody(req) {
-  return new Promise((resolve) => {
+function readRawBody(req, maxBytes = MAX_WS_SEND_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const rawLen = req.headers && req.headers['content-length'];
+    if (rawLen !== undefined) {
+      const trimmed = String(rawLen).trim();
+      const declared = Number(trimmed);
+      if (trimmed !== '' && Number.isFinite(declared) && declared > maxBytes) {
+        reject(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+    }
     const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', () => resolve(Buffer.alloc(0)));
+    let totalBytes = 0;
+    let settled = false;
+    const finish = (err, buf) => {
+      if (settled) return;
+      settled = true;
+      req.removeListener('data', onData);
+      req.removeListener('end', onEnd);
+      req.removeListener('error', onError);
+      if (err) {
+        reject(err);
+      } else {
+        resolve(buf);
+      }
+    };
+    const onData = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        chunks.length = 0;
+        req.pause();
+        finish(new PayloadTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(buf);
+    };
+    const onEnd = () => finish(null, Buffer.concat(chunks, totalBytes));
+    const onError = () => finish(null, Buffer.alloc(0));
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
   });
 }
 
@@ -1437,53 +2067,212 @@ function sendJson(res, statusCode, payload) {
 /**
  * Creates and starts the MuJoCo Studio Web sidecar server.
  * @param {!Object=} options
- * @return {!Promise<{server: !http.Server, port: number, state: !Object, close: function(): !Promise<void>}>}
+ * @return {!Promise<{server: !http.Server, port: number, state: !Object, sessions: !Map<string, !Object>, close: function(): !Promise<void>}>}
  */
 export async function startStudioSidecarServer(options = {}) {
   const expectedToken = resolveExpectedSidecarToken(options);
+  const maxSessions = resolveMaxSessions(options);
+  const maxJsonBodyBytes = resolvePositiveByteLimit(
+    options.maxJsonBodyBytes,
+    MAX_JSON_BODY_BYTES,
+  );
+  const maxWsPollBodyBytes = resolvePositiveByteLimit(
+    options.maxWsPollBodyBytes,
+    MAX_WS_POLL_BODY_BYTES,
+  );
+  const maxWsSendBodyBytes = resolvePositiveByteLimit(
+    options.maxWsSendBodyBytes,
+    MAX_WS_SEND_BODY_BYTES,
+  );
+  const maxWsDropBodyBytes = resolvePositiveByteLimit(
+    options.maxWsDropBodyBytes,
+    MAX_WS_DROP_BODY_BYTES,
+  );
+  const maxHtmlProxyBytes = resolvePositiveByteLimit(
+    options.maxHtmlProxyBytes,
+    MAX_HTML_PROXY_BYTES,
+  );
+  const maxSnapshotBytes = resolvePositiveByteLimit(
+    options.maxSnapshotBytes,
+    MAX_SNAPSHOT_BYTES,
+  );
+  const notifyToken = String(
+    options.notifyToken || crypto.randomBytes(16).toString('hex'),
+  );
+  const requireNotifyToken =
+    options.requireNotifyToken !== undefined
+      ? Boolean(options.requireNotifyToken)
+      : !options.disableSdk;
   /** @type {!Map<string, function(): void>} tunnel key -> teardown */
   const wsTunnels = new Map();
+  /** @type {!Set<function(): void>} active raw WS upgrade teardowns */
+  const activeUpgradeTeardowns = new Set();
   /** @type {!Map<string, !Object>} session id -> HTTP-tunneled WS session */
   const httpWsSessions = new Map();
+  /** @type {!Map<string, !Set<symbol>>} sessionKey -> active viewer WS tokens */
+  const activeViewersBySession = new Map();
+  /** @type {!Set<string>} in-flight LRU shutdown keys (`sid:pid:port`) */
+  const evictingKeys = new Set();
+  /** @type {!Map<string, {pid: number, started_at: number, instance_id: string}>} */
+  const evictedDiskSnapshots = new Map();
+  let activityClock = 0;
 
-  const state = {
-    pid: 0,
-    http_port: Number(options.initialHttpPort || 0),
-    control_port: Number(options.initialControlPort || 0),
-    workspace_dir: options.initialWorkspaceDir || '',
-    runtime_dir: '',
-    status_file: '',
-    snapshot_file: '',
-    scene_source: '',
-    started_at: 0,
-  };
+  function nextActivityTick() {
+    const now = Date.now();
+    activityClock = Math.max(now, activityClock + 1);
+    return activityClock;
+  }
 
-  /** @type {!Set<!http.ServerResponse>} */
+  function normalizeStartedAtMs(raw) {
+    const n = Number(raw || 0);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n > 1e11 ? Math.floor(n) : Math.floor(n * 1000);
+  }
+
+  function createEmptySessionState(sessionId = '') {
+    return {
+      session_id: sessionId,
+      instance_id: '',
+      pid: 0,
+      http_port: 0,
+      control_port: 0,
+      workspace_dir: '',
+      workspace_name: '',
+      runtime_dir: '',
+      status_file: '',
+      snapshot_file: '',
+      scene_source: '',
+      started_at: 0,
+      last_active_ms: 0,
+      max_sessions: null,
+    };
+  }
+
+  // Legacy default session state (kept as `state` for backward compatibility).
+  const state = createEmptySessionState('');
+  state.http_port = Number(options.initialHttpPort || 0);
+  state.control_port = Number(options.initialControlPort || 0);
+  state.workspace_dir = options.initialWorkspaceDir || '';
+  state.workspace_name = state.workspace_dir
+    ? path.basename(state.workspace_dir)
+    : '';
+
+  /** @type {!Map<string, !Object>} sanitized session_id -> session state */
+  const sessions = new Map();
+  /** @type {!Map<string, string>} sessionKey -> control token read from disk */
+  const controlTokensBySession = new Map();
+  /** @type {!Map<string, number>} disk-backed session ID -> observed PID */
+  const diskBackedSessionPids = new Map();
+  /** @type {?number} observed PID when legacy state came from disk */
+  let diskBackedLegacyPid = null;
+  const isolatedPidNamespace =
+    options.isolatedPidNamespace !== undefined
+      ? Boolean(options.isolatedPidNamespace)
+      : isInIsolatedPidNamespace();
+  const checkPidLiveness =
+    options.checkPidLiveness !== false && !isolatedPidNamespace;
+
+  /** @type {!Set<{res: !http.ServerResponse, requestedKey: string, explicit: boolean}>} */
   const sseClients = new Set();
   let eventSeq = 0;
-  /** @type {!Array<{seq: number, payload: !Object}>} */
-  const eventHistory = [];
+  /** @type {!Map<string, !Array<{seq: number, payload: !Object}>>} */
+  const eventHistoryBySession = new Map();
 
-  function broadcastSse(payload) {
+  function getEventHistory(sessionKey) {
+    const key = sessionKey || '';
+    let history = eventHistoryBySession.get(key);
+    if (!history) {
+      history = [];
+      eventHistoryBySession.set(key, history);
+    }
+    return history;
+  }
+
+  function hasActiveNamedSession(sessionKey) {
+    if (!sessionKey) return false;
+    const entry = sessions.get(sessionKey);
+    return Boolean(entry && entry.http_port > 0);
+  }
+
+  function touchSession(sessionKey) {
+    const key = sessionKey || '';
+    const entry = key ? sessions.get(key) : state;
+    if (entry && entry.http_port > 0) {
+      entry.last_active_ms = nextActivityTick();
+    }
+  }
+
+  function hasActiveViewers(sessionKey) {
+    const set = activeViewersBySession.get(sessionKey || '');
+    return Boolean(set && set.size > 0);
+  }
+
+  function addActiveViewer(sessionKey) {
+    const key = sessionKey || '';
+    let set = activeViewersBySession.get(key);
+    if (!set) {
+      set = new Set();
+      activeViewersBySession.set(key, set);
+    }
+    const tok = Symbol('viewer');
+    set.add(tok);
+    touchSession(key);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = activeViewersBySession.get(key);
+      if (cur) {
+        cur.delete(tok);
+        if (cur.size === 0) {
+          activeViewersBySession.delete(key);
+        }
+      }
+      touchSession(key);
+    };
+  }
+
+  function broadcastSse(payload, targetKey = '') {
+    const key = targetKey || '';
     eventSeq += 1;
-    eventHistory.push({ seq: eventSeq, payload });
-    if (eventHistory.length > 64) {
-      eventHistory.shift();
+    const history = getEventHistory(key);
+    history.push({ seq: eventSeq, payload });
+    if (history.length > 64) {
+      history.shift();
     }
     const data = `data: ${JSON.stringify(payload)}\n\n`;
     for (const client of sseClients) {
+      const matchesExact = client.requestedKey === key;
+      const matchesLegacyFallback =
+        key === '' &&
+        !client.explicit &&
+        (!client.requestedKey || !hasActiveNamedSession(client.requestedKey));
+      if (!matchesExact && !matchesLegacyFallback) {
+        continue;
+      }
       try {
-        client.write(data);
+        client.res.write(data);
       } catch (_) {
         sseClients.delete(client);
       }
     }
   }
 
-  function openUpstreamWsSession(targetPort, cleanPath, protocols) {
+  function openUpstreamWsSession(
+    targetPort,
+    cleanPath,
+    protocols,
+    sessionKey = '',
+    upstreamPathname = '',
+  ) {
     return new Promise((resolve) => {
+      const protoCheck = validateWsProtocols(protocols);
+      if (!isSafeHttpRequestTarget(cleanPath) || !protoCheck.ok) {
+        resolve({ ok: false, status: 400 });
+        return;
+      }
       const sessionId = crypto.randomBytes(16).toString('hex');
-      const tunnelKey = tunnelKeyFor(cleanPath);
+      const tunnelKey = tunnelKeyFor(cleanPath, targetPort);
       if (tunnelKey) {
         const previous = wsTunnels.get(tunnelKey);
         if (previous) {
@@ -1495,12 +2284,15 @@ export async function startStudioSidecarServer(options = {}) {
       upstreamSocket.setNoDelay(true);
 
       let handshakeDone = false;
+      let releaseViewer = null;
       let rxBuf = Buffer.alloc(0);
       let fragOpcode = 0;
       let fragChunks = [];
 
       const session = {
         id: sessionId,
+        sessionKey: sessionKey || '',
+        upstreamPathname: upstreamPathname || '',
         lastSeen: Date.now(),
         /** @type {!Array<{type: number, payload: !Buffer}>} */
         outQueue: [],
@@ -1568,6 +2360,11 @@ export async function startStudioSidecarServer(options = {}) {
       function markClosed(code, reason) {
         if (tunnelKey && wsTunnels.get(tunnelKey) === teardown) {
           wsTunnels.delete(tunnelKey);
+        }
+        if (releaseViewer) {
+          const releaseFn = releaseViewer;
+          releaseViewer = null;
+          releaseFn();
         }
         if (!session.closedInfo) {
           session.closedInfo = { code, reason };
@@ -1673,10 +2470,8 @@ export async function startStudioSidecarServer(options = {}) {
           `Sec-WebSocket-Key: ${wsKey}`,
           'Sec-WebSocket-Version: 13',
         ];
-        if (Array.isArray(protocols) && protocols.length > 0) {
-          reqLines.push(`Sec-WebSocket-Protocol: ${protocols.join(', ')}`);
-        } else if (typeof protocols === 'string' && protocols) {
-          reqLines.push(`Sec-WebSocket-Protocol: ${protocols}`);
+        if (protoCheck.list.length > 0) {
+          reqLines.push(`Sec-WebSocket-Protocol: ${protoCheck.list.join(', ')}`);
         }
         reqLines.push('', '');
         upstreamSocket.write(reqLines.join('\r\n'));
@@ -1711,6 +2506,7 @@ export async function startStudioSidecarServer(options = {}) {
               }
             }
           }
+          releaseViewer = addActiveViewer(session.sessionKey);
           httpWsSessions.set(sessionId, session);
           resolve({ ok: true, id: sessionId, protocol: negotiatedProtocol });
           if (rxBuf.length > 0) {
@@ -1758,63 +2554,664 @@ export async function startStudioSidecarServer(options = {}) {
     wsSessionReaperInterval.unref();
   }
 
-  function updateSessionState(candidate) {
-    if (!candidate || typeof candidate !== 'object') return false;
-    if (candidate.event === 'session_stopped') {
-      const hadSession =
-        state.http_port > 0 || state.control_port > 0 || state.pid > 0;
-      state.http_port = 0;
-      state.control_port = 0;
-      state.pid = 0;
-      return hadSession;
+  function readControlTokenFromSessionFile(
+    sessionKey,
+    expectedPid = 0,
+    expectedInstanceId = '',
+  ) {
+    const key = sessionKey || '';
+    const matchesIdentity = (parsed) => {
+      if (!parsed || typeof parsed !== 'object') return false;
+      const pid = Number(parsed.pid || 0);
+      if (expectedPid > 0 && pid !== expectedPid) return false;
+      const inst = String(parsed.instance_id || '');
+      if (expectedInstanceId && inst && inst !== expectedInstanceId) {
+        return false;
+      }
+      return true;
+    };
+    if (!key) {
+      const sessionPaths = options.sessionPaths || getCandidateSessionPaths();
+      for (const p of sessionPaths) {
+        if (!isSafeOwnedPath(p, false)) continue;
+        try {
+          const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
+          if (!matchesIdentity(parsed)) continue;
+          const tok = sanitizeControlToken(parsed.control_token);
+          if (tok) return tok;
+        } catch (_) {}
+      }
+      return '';
     }
-    const nextHttpPort = Number(candidate.http_port || 0);
-    const nextControlPort = Number(candidate.control_port || 0);
-    const nextPid = Number(candidate.pid || 0);
+    for (const dir of getCandidateSessionDirs(options)) {
+      if (!isSafeOwnedPath(dir, true)) continue;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir);
+      } catch (_) {
+        continue;
+      }
+      for (const fname of entries) {
+        if (!fname.endsWith('.json') || fname.startsWith('.')) continue;
+        const fullPath = path.join(dir, fname);
+        if (!isSafeOwnedPath(fullPath, false)) continue;
+        const fallbackSid = sanitizeSessionId(fname.slice(0, -'.json'.length));
+        try {
+          const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
+          const sid = sanitizeSessionId(parsed.session_id || fallbackSid);
+          if (sid !== key || !matchesIdentity(parsed)) continue;
+          const tok = sanitizeControlToken(parsed.control_token);
+          if (tok) return tok;
+        } catch (_) {}
+      }
+    }
+    return '';
+  }
+
+  function getSessionControlToken(sessionKey, entry) {
+    const key = sessionKey || '';
+    const cached = controlTokensBySession.get(key);
+    if (cached) return cached;
+    const fromDisk = readControlTokenFromSessionFile(
+      key,
+      entry ? Number(entry.pid || 0) : 0,
+      entry ? String(entry.instance_id || '') : '',
+    );
+    if (fromDisk) {
+      controlTokensBySession.set(key, fromDisk);
+    }
+    return fromDisk;
+  }
+
+  function applyCandidateToState(
+    target,
+    candidate,
+    sessionKey = '',
+    fromDisk = false,
+  ) {
+    const key = sessionKey || '';
+    if (!candidate || typeof candidate !== 'object') {
+      return { changed: false, accepted: false };
+    }
+    const eventName = String(candidate.event || '');
+    const rawPid = Number(candidate.pid || 0);
+    const candPid = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : 0;
+    if (eventName === 'session_stopped') {
+      if (target.pid > 0 && candPid !== target.pid) {
+        return { changed: false, accepted: false };
+      }
+      const hadSession =
+        target.http_port > 0 || target.control_port > 0 || target.pid > 0;
+      target.http_port = 0;
+      target.control_port = 0;
+      target.pid = 0;
+      target.instance_id = '';
+      target.last_active_ms = 0;
+      target.max_sessions = null;
+      controlTokensBySession.delete(key);
+      return { changed: hadSession, accepted: true };
+    }
+    if (
+      eventName !== 'session_started' &&
+      target.pid > 0 &&
+      candPid !== target.pid
+    ) {
+      return { changed: false, accepted: false };
+    }
+    const nextHttpPort = parseValidPort(candidate.http_port);
+    const nextControlPort = parseValidPort(candidate.control_port);
+    const nextPid = candPid;
+    const nextInstanceId = String(candidate.instance_id || '');
     const nextWorkspace = String(candidate.workspace_dir || '');
+    const nextWorkspaceName = String(
+      candidate.workspace_name ||
+        (nextWorkspace ? path.basename(nextWorkspace) : ''),
+    );
     const nextRuntimeDir = String(candidate.runtime_dir || '');
     const nextStatusFile = String(candidate.status_file || '');
     const nextSnapshotFile = String(candidate.snapshot_file || '');
     const nextScene = String(candidate.scene_source || '');
+    const wasInactiveOrReplaced =
+      target.http_port <= 0 ||
+      (nextPid > 0 && target.pid > 0 && nextPid !== target.pid) ||
+      (Boolean(nextInstanceId) &&
+        Boolean(target.instance_id) &&
+        nextInstanceId !== target.instance_id);
     const changed =
-      (nextHttpPort > 0 && nextHttpPort !== state.http_port) ||
-      (nextControlPort > 0 && nextControlPort !== state.control_port) ||
-      (nextPid > 0 && nextPid !== state.pid) ||
-      (nextWorkspace && nextWorkspace !== state.workspace_dir);
+      (nextHttpPort > 0 && nextHttpPort !== target.http_port) ||
+      (nextControlPort > 0 && nextControlPort !== target.control_port) ||
+      (nextPid > 0 && nextPid !== target.pid) ||
+      (Boolean(nextInstanceId) && nextInstanceId !== target.instance_id) ||
+      (nextWorkspace && nextWorkspace !== target.workspace_dir);
 
-    if (nextHttpPort > 0) state.http_port = nextHttpPort;
-    if (nextControlPort > 0) state.control_port = nextControlPort;
-    if (nextPid > 0) state.pid = nextPid;
-    if (nextWorkspace) state.workspace_dir = nextWorkspace;
-    if (nextRuntimeDir) state.runtime_dir = nextRuntimeDir;
-    if (nextStatusFile) state.status_file = nextStatusFile;
-    if (nextSnapshotFile) state.snapshot_file = nextSnapshotFile;
-    if (nextScene) state.scene_source = nextScene;
-    if (candidate.started_at) state.started_at = Number(candidate.started_at);
-    return changed;
+    if (nextHttpPort > 0) target.http_port = nextHttpPort;
+    if (nextControlPort > 0) target.control_port = nextControlPort;
+    if (nextPid > 0) target.pid = nextPid;
+    if (nextInstanceId) {
+      target.instance_id = nextInstanceId;
+    } else if (wasInactiveOrReplaced) {
+      target.instance_id = '';
+    }
+    if (nextWorkspace) target.workspace_dir = nextWorkspace;
+    if (nextWorkspaceName) target.workspace_name = nextWorkspaceName;
+    if (nextRuntimeDir) target.runtime_dir = nextRuntimeDir;
+    if (nextStatusFile) target.status_file = nextStatusFile;
+    if (nextSnapshotFile) target.snapshot_file = nextSnapshotFile;
+    if (nextScene) target.scene_source = nextScene;
+    if (candidate.started_at) target.started_at = Number(candidate.started_at);
+    if (
+      candidate.max_sessions !== undefined &&
+      candidate.max_sessions !== null
+    ) {
+      const rawMax = Number(candidate.max_sessions);
+      if (Number.isInteger(rawMax) && rawMax >= 0) {
+        target.max_sessions = rawMax;
+      }
+    } else if (wasInactiveOrReplaced) {
+      target.max_sessions = null;
+    }
+    if (wasInactiveOrReplaced) {
+      controlTokensBySession.delete(key);
+    }
+    if (fromDisk) {
+      const nextControlToken = sanitizeControlToken(candidate.control_token);
+      if (nextControlToken) {
+        controlTokensBySession.set(key, nextControlToken);
+      } else {
+        controlTokensBySession.delete(key);
+      }
+    }
+    if (target.http_port > 0) {
+      if (!fromDisk) {
+        target.last_active_ms = nextActivityTick();
+      } else if (wasInactiveOrReplaced || !(target.last_active_ms > 0)) {
+        target.last_active_ms =
+          normalizeStartedAtMs(candidate.started_at) || nextActivityTick();
+      }
+    }
+    return { changed, accepted: true };
+  }
+
+  function updateSessionState(candidate, { fromDisk = false } = {}) {
+    if (!candidate || typeof candidate !== 'object') {
+      return { sessionId: '', state, changed: false, accepted: false };
+    }
+    const sid = sanitizeSessionId(candidate.session_id || '');
+    if (sid) {
+      let target = sessions.get(sid);
+      if (!target) {
+        if (candidate.event === 'session_stopped') {
+          return {
+            sessionId: sid,
+            state: createEmptySessionState(sid),
+            changed: false,
+            accepted: false,
+          };
+        }
+        target = createEmptySessionState(sid);
+        sessions.set(sid, target);
+      }
+      const { changed, accepted } = applyCandidateToState(
+        target,
+        candidate,
+        sid,
+        fromDisk,
+      );
+      return { sessionId: sid, state: target, changed, accepted };
+    }
+    const { changed, accepted } = applyCandidateToState(
+      state,
+      candidate,
+      '',
+      fromDisk,
+    );
+    return { sessionId: '', state, changed, accepted };
+  }
+
+  function resolveSession(reqSession) {
+    const { sessionKey, explicit } = reqSession || {
+      sessionKey: '',
+      explicit: false,
+    };
+    if (explicit) {
+      if (!sessionKey) {
+        const hasLegacy =
+          state.http_port > 0 ||
+          Boolean(state.snapshot_file) ||
+          Boolean(state.runtime_dir);
+        return { state: hasLegacy ? state : null, resolvedKey: '' };
+      }
+      return {
+        state: sessions.get(sessionKey) || null,
+        resolvedKey: sessionKey,
+      };
+    }
+    if (sessionKey) {
+      const exact = sessions.get(sessionKey);
+      if (exact && exact.http_port > 0) {
+        return { state: exact, resolvedKey: sessionKey };
+      }
+      if (state.http_port > 0) {
+        return { state, resolvedKey: '' };
+      }
+      if (exact) {
+        return { state: exact, resolvedKey: sessionKey };
+      }
+      return { state: null, resolvedKey: sessionKey };
+    }
+    return { state, resolvedKey: '' };
+  }
+
+  function listActiveSessions() {
+    const out = [];
+    const pickPublicFields = (entry, sessionId) => ({
+      session_id: sessionId,
+      workspace_name: entry.workspace_name || '',
+      workspace_dir: entry.workspace_dir || '',
+      scene_source: entry.scene_source || '',
+      http_port: entry.http_port,
+      started_at: entry.started_at || 0,
+    });
+    for (const [sid, entry] of sessions.entries()) {
+      if (entry.http_port > 0) {
+        out.push(pickPublicFields(entry, sid));
+      }
+    }
+    if (state.http_port > 0) {
+      out.push(pickPublicFields(state, 'default'));
+    }
+    out.sort((a, b) => Number(b.started_at || 0) - Number(a.started_at || 0));
+    return out;
+  }
+
+  function postControlShutdown(
+    controlPort,
+    payload,
+    timeoutMs = 400,
+    controlToken = '',
+  ) {
+    return new Promise((resolve) => {
+      const rawBody = Buffer.from(JSON.stringify(payload), 'utf-8');
+      const headers = {
+        'Content-Type': 'application/json',
+        'Content-Length': String(rawBody.length),
+      };
+      const safeToken = sanitizeControlToken(controlToken);
+      if (safeToken) {
+        headers['X-Studio-Control-Token'] = safeToken;
+      }
+      let settled = false;
+      const done = (result) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: controlPort,
+          method: 'POST',
+          path: '/_studio/shutdown',
+          headers,
+        },
+        (res) => {
+          const chunks = [];
+          let totalBytes = 0;
+          let overflowed = false;
+          res.on('data', (c) => {
+            if (overflowed) return;
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+            totalBytes += buf.length;
+            if (totalBytes > MAX_CONTROL_RESPONSE_BYTES) {
+              overflowed = true;
+              chunks.length = 0;
+              return;
+            }
+            chunks.push(buf);
+          });
+          res.on('end', () => {
+            let parsed = {};
+            if (!overflowed) {
+              try {
+                parsed = JSON.parse(
+                  Buffer.concat(chunks, totalBytes).toString('utf-8'),
+                );
+              } catch (_) {}
+            }
+            done({ status: res.statusCode || 0, body: parsed, netError: false });
+          });
+        },
+      );
+      req.setTimeout(timeoutMs, () => {
+        req.destroy();
+        done({ status: 0, body: {}, netError: true });
+      });
+      req.on('error', () => done({ status: 0, body: {}, netError: true }));
+      req.write(rawBody);
+      req.end();
+    });
+  }
+
+  async function shutdownSessionVictim(sid, entry) {
+    if (
+      !(entry.http_port > 0) ||
+      entry.max_sessions === 0 ||
+      hasActiveViewers(sid)
+    ) {
+      return false;
+    }
+    const targetPid = entry.pid;
+    const targetHttpPort = entry.http_port;
+    const targetControlPort = entry.control_port;
+    const targetInstanceId = entry.instance_id || '';
+    const targetStartedAt = Number(entry.started_at || 0);
+    const evictKey = `${sid}:${targetPid}:${targetControlPort}`;
+    if (evictingKeys.has(evictKey)) return false;
+    evictingKeys.add(evictKey);
+    try {
+      let shouldEvict = true;
+      if (targetControlPort > 0) {
+        const payload = {
+          pid: targetPid,
+          session_id: sid,
+          only_if_idle: true,
+          reason: 'LRU session cap exceeded',
+        };
+        if (targetInstanceId) {
+          payload.instance_id = targetInstanceId;
+        }
+        const targetControlToken = getSessionControlToken(sid, entry);
+        const resp = await postControlShutdown(
+          targetControlPort,
+          payload,
+          400,
+          targetControlToken,
+        );
+        if (resp.status === 409) {
+          shouldEvict = false;
+          if (resp.body && Number(resp.body.active_viewers || 0) > 0) {
+            touchSession(sid);
+          }
+        } else if (!resp.netError && (resp.status < 200 || resp.status >= 300)) {
+          shouldEvict = false;
+        }
+      }
+      if (
+        shouldEvict &&
+        sessions.get(sid) === entry &&
+        entry.pid === targetPid &&
+        entry.http_port === targetHttpPort
+      ) {
+        evictedDiskSnapshots.set(sid, {
+          pid: targetPid,
+          started_at: targetStartedAt,
+          instance_id: targetInstanceId,
+        });
+        diskBackedSessionPids.delete(sid);
+        controlTokensBySession.delete(sid);
+        entry.http_port = 0;
+        entry.control_port = 0;
+        entry.pid = 0;
+        entry.instance_id = '';
+        entry.last_active_ms = 0;
+        entry.max_sessions = null;
+        broadcastSse(
+          { event: 'session_stopped', session_id: sid, reason: 'lru_evicted' },
+          sid,
+        );
+        return true;
+      }
+      return false;
+    } finally {
+      evictingKeys.delete(evictKey);
+    }
+  }
+
+  function remainingSessionExcess() {
+    if (!(maxSessions > 0)) return 0;
+    let liveCount = 0;
+    let inFlightCount = 0;
+    for (const [sid, entry] of sessions.entries()) {
+      if (entry.http_port > 0) {
+        liveCount += 1;
+        if (evictingKeys.has(`${sid}:${entry.pid}:${entry.control_port}`)) {
+          inFlightCount += 1;
+        }
+      }
+    }
+    return liveCount - inFlightCount - maxSessions;
+  }
+
+  async function enforceMaxSessions(protectedKeys = '') {
+    if (remainingSessionExcess() <= 0) return;
+    const protectedSet =
+      protectedKeys instanceof Set
+        ? protectedKeys
+        : protectedKeys
+          ? new Set([protectedKeys])
+          : new Set();
+    const candidates = [];
+    for (const [sid, entry] of sessions.entries()) {
+      if (!(entry.http_port > 0)) continue;
+      if (protectedSet.has(sid)) continue;
+      if (entry.max_sessions === 0) continue;
+      if (hasActiveViewers(sid)) continue;
+      if (evictingKeys.has(`${sid}:${entry.pid}:${entry.control_port}`)) {
+        continue;
+      }
+      candidates.push([sid, entry]);
+    }
+    candidates.sort((a, b) => {
+      const diff = (a[1].last_active_ms || 0) - (b[1].last_active_ms || 0);
+      if (diff !== 0) return diff;
+      const sDiff = Number(a[1].started_at || 0) - Number(b[1].started_at || 0);
+      if (sDiff !== 0) return sDiff;
+      return a[0].localeCompare(b[0]);
+    });
+    for (const [sid, entry] of candidates) {
+      if (remainingSessionExcess() <= 0) break;
+      if (!(entry.http_port > 0)) continue;
+      await shutdownSessionVictim(sid, entry);
+    }
   }
 
   function refreshFromSessionFiles() {
     const sessionPaths = options.sessionPaths || getCandidateSessionPaths();
     let newest = null;
     let newestMtime = -1;
+    let hadLegacyTransientError = false;
+    const deadLegacyPids = new Set();
     for (const p of sessionPaths) {
+      if (!fs.existsSync(p)) continue;
+      if (!isSafeOwnedPath(p, false)) continue;
       try {
-        if (!fs.existsSync(p)) continue;
         const stat = fs.statSync(p);
         const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
+        const httpPort = parseValidPort(parsed.http_port);
+        if (!(httpPort > 0)) continue;
+        const pid = Number(parsed.pid || 0);
+        if (checkPidLiveness && pid > 0 && !isPidAlive(pid)) {
+          deadLegacyPids.add(pid);
+          continue;
+        }
         const ts = Number(parsed.started_at || stat.mtimeMs || 0);
-        if (ts >= newestMtime && Number(parsed.http_port) > 0) {
+        if (ts >= newestMtime) {
           newestMtime = ts;
           newest = parsed;
         }
-      } catch (_) {}
+      } catch (_) {
+        hadLegacyTransientError = true;
+      }
     }
     if (newest) {
-      const changed = updateSessionState(newest);
+      diskBackedLegacyPid = Number(newest.pid || 0);
+      const { changed } = updateSessionState(
+        {
+          ...newest,
+          event: 'session_started',
+          session_id: '',
+        },
+        { fromDisk: true },
+      );
       if (changed) {
-        broadcastSse({ event: 'session_started', ...state });
+        broadcastSse({ event: 'session_started', ...state }, '');
       }
+    } else if (!hadLegacyTransientError) {
+      const diskEvict =
+        diskBackedLegacyPid !== null && state.pid === diskBackedLegacyPid;
+      const deadPidEvict = state.pid > 0 && deadLegacyPids.has(state.pid);
+      if (diskEvict || deadPidEvict) {
+        diskBackedLegacyPid = null;
+        controlTokensBySession.delete('');
+        if (state.http_port > 0 || state.control_port > 0 || state.pid > 0) {
+          state.http_port = 0;
+          state.control_port = 0;
+          state.pid = 0;
+          broadcastSse({ event: 'session_stopped', session_id: '' }, '');
+        }
+      }
+    }
+
+    const sessionDirs = getCandidateSessionDirs(options);
+    const newestBySid = new Map();
+    const seenOnDiskSids = new Set();
+    const transientErrorSids = new Set();
+    const deadNamedPids = new Map();
+    for (const dir of sessionDirs) {
+      if (!fs.existsSync(dir)) continue;
+      if (!isSafeOwnedPath(dir, true)) continue;
+      let entries;
+      try {
+        entries = fs.readdirSync(dir);
+      } catch (_) {
+        continue;
+      }
+      for (const fname of entries) {
+        if (!fname.endsWith('.json') || fname.startsWith('.')) continue;
+        const fullPath = path.join(dir, fname);
+        if (!isSafeOwnedPath(fullPath, false)) continue;
+        const fallbackSid = sanitizeSessionId(
+          fname.slice(0, -'.json'.length),
+        );
+        try {
+          const stat = fs.statSync(fullPath);
+          const parsed = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
+          const httpPort = parseValidPort(parsed.http_port);
+          if (!(httpPort > 0)) continue;
+          const sid = sanitizeSessionId(parsed.session_id || fallbackSid);
+          if (!sid) continue;
+          seenOnDiskSids.add(sid);
+          const pid = Number(parsed.pid || 0);
+          if (checkPidLiveness && pid > 0 && !isPidAlive(pid)) {
+            let deadSet = deadNamedPids.get(sid);
+            if (!deadSet) {
+              deadSet = new Set();
+              deadNamedPids.set(sid, deadSet);
+            }
+            deadSet.add(pid);
+            continue;
+          }
+          const evictedSnap = evictedDiskSnapshots.get(sid);
+          if (evictedSnap) {
+            const candInst = String(parsed.instance_id || '');
+            const candStarted = Number(parsed.started_at || 0);
+            const sameInstance =
+              candInst && evictedSnap.instance_id
+                ? candInst === evictedSnap.instance_id
+                : pid === evictedSnap.pid &&
+                  candStarted === evictedSnap.started_at;
+            if (sameInstance) {
+              continue;
+            }
+            evictedDiskSnapshots.delete(sid);
+          }
+          const ts = Number(parsed.started_at || stat.mtimeMs || 0);
+          const prev = newestBySid.get(sid);
+          if (!prev || ts >= prev.ts) {
+            newestBySid.set(sid, {
+              ts,
+              parsed: {
+                ...parsed,
+                event: 'session_started',
+                session_id: sid,
+              },
+            });
+          }
+        } catch (_) {
+          if (fallbackSid) transientErrorSids.add(fallbackSid);
+        }
+      }
+    }
+
+    for (const sid of Array.from(evictedDiskSnapshots.keys())) {
+      if (!seenOnDiskSids.has(sid) && !transientErrorSids.has(sid)) {
+        evictedDiskSnapshots.delete(sid);
+      }
+    }
+
+    const newlyDiscoveredDiskItems = [];
+    for (const [sid, item] of newestBySid.entries()) {
+      diskBackedSessionPids.set(sid, Number(item.parsed.pid || 0));
+      const { state: target, changed } = updateSessionState(item.parsed, {
+        fromDisk: true,
+      });
+      if (changed) {
+        newlyDiscoveredDiskItems.push({ sid, ts: item.ts });
+        broadcastSse({ event: 'session_started', ...target }, sid);
+      }
+    }
+
+    for (const [sid, diskPid] of Array.from(diskBackedSessionPids.entries())) {
+      if (newestBySid.has(sid) || transientErrorSids.has(sid)) {
+        continue;
+      }
+      diskBackedSessionPids.delete(sid);
+      const entry = sessions.get(sid);
+      if (
+        entry &&
+        entry.pid === diskPid &&
+        (entry.http_port > 0 || entry.control_port > 0 || entry.pid > 0)
+      ) {
+        controlTokensBySession.delete(sid);
+        entry.http_port = 0;
+        entry.control_port = 0;
+        entry.pid = 0;
+        entry.instance_id = '';
+        entry.last_active_ms = 0;
+        entry.max_sessions = null;
+        broadcastSse({ event: 'session_stopped', session_id: sid }, sid);
+      }
+    }
+
+    for (const [sid, deadPids] of deadNamedPids.entries()) {
+      if (newestBySid.has(sid) || transientErrorSids.has(sid)) {
+        continue;
+      }
+      const entry = sessions.get(sid);
+      if (
+        entry &&
+        entry.pid > 0 &&
+        deadPids.has(entry.pid) &&
+        (entry.http_port > 0 || entry.control_port > 0)
+      ) {
+        diskBackedSessionPids.delete(sid);
+        controlTokensBySession.delete(sid);
+        entry.http_port = 0;
+        entry.control_port = 0;
+        entry.pid = 0;
+        entry.instance_id = '';
+        entry.last_active_ms = 0;
+        entry.max_sessions = null;
+        broadcastSse({ event: 'session_stopped', session_id: sid }, sid);
+      }
+    }
+
+    if (newlyDiscoveredDiskItems.length > 0 && maxSessions > 0) {
+      newlyDiscoveredDiskItems.sort((a, b) => b.ts - a.ts);
+      const protectedSet = new Set(
+        newlyDiscoveredDiskItems.slice(0, maxSessions).map((item) => item.sid),
+      );
+      void enforceMaxSessions(protectedSet);
     }
   }
 
@@ -1879,11 +3276,36 @@ export async function startStudioSidecarServer(options = {}) {
       typeof proxyOptions === 'boolean'
         ? proxyOptions
         : Boolean(proxyOptions && proxyOptions.transformHtml);
+    const loopbackControl = Boolean(
+      proxyOptions &&
+        typeof proxyOptions === 'object' &&
+        proxyOptions.loopbackControl,
+    );
+    const controlToken =
+      proxyOptions && typeof proxyOptions === 'object'
+        ? sanitizeControlToken(proxyOptions.controlToken)
+        : '';
     const onError =
       proxyOptions && typeof proxyOptions === 'object' ? proxyOptions.onError : null;
+    const reqSession =
+      proxyOptions && typeof proxyOptions === 'object' && proxyOptions.reqSession
+        ? proxyOptions.reqSession
+        : extractRequestSession(req);
 
-    const outHeaders = { ...req.headers, host: `127.0.0.1:${targetPort}` };
+    // Keep the browser's `Host` on WebViewer (`http_port`) requests: a viewer
+    // may check it against front-end proxy headers and reject rewritten `Host`
+    // values (421). Strip `Origin` and rewrite `Host` to loopback only when
+    // proxying authenticated requests to `studiod`'s loopback `control_port`.
+    const outHeaders = { ...req.headers };
     delete outHeaders['accept-encoding'];
+    if (loopbackControl) {
+      delete outHeaders['origin'];
+      delete outHeaders['x-studio-control-token'];
+      outHeaders['host'] = `127.0.0.1:${targetPort}`;
+      if (controlToken) {
+        outHeaders['x-studio-control-token'] = controlToken;
+      }
+    }
 
     const reqToken = extractRequestToken(req);
 
@@ -1909,10 +3331,34 @@ export async function startStudioSidecarServer(options = {}) {
           String(proxyRes.headers['content-type'] || '').includes('text/html')
         ) {
           const chunks = [];
-          proxyRes.on('data', (c) => chunks.push(c));
+          let htmlBytes = 0;
+          let htmlOverflow = false;
+          proxyRes.on('data', (c) => {
+            if (htmlOverflow) return;
+            const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+            htmlBytes += buf.length;
+            if (htmlBytes > maxHtmlProxyBytes) {
+              htmlOverflow = true;
+              chunks.length = 0;
+              proxyRes.destroy();
+              if (!res.headersSent) {
+                sendJson(res, 502, {
+                  error: 'Upstream HTML response exceeds size limit',
+                });
+              }
+              return;
+            }
+            chunks.push(buf);
+          });
           proxyRes.on('end', () => {
-            const rawHtml = Buffer.concat(chunks).toString('utf-8');
-            const injected = injectClientBridgeIntoHtml(rawHtml, reqToken);
+            if (htmlOverflow || res.headersSent) return;
+            const rawHtml = Buffer.concat(chunks, htmlBytes).toString('utf-8');
+            const injected = injectClientBridgeIntoHtml(
+              rawHtml,
+              reqToken,
+              reqSession.sessionKey,
+              reqSession.explicit,
+            );
             const buf = Buffer.from(injected, 'utf-8');
             cleanHeaders['content-length'] = String(buf.length);
             cleanHeaders['cache-control'] = 'no-store';
@@ -1949,28 +3395,34 @@ export async function startStudioSidecarServer(options = {}) {
     req.pipe(proxyReq);
   }
 
-  function serveContextFallbackOr503(req, res, pathname) {
+  function serveContextFallbackOr503(req, res, pathname, targetState) {
+    const fallbackState = targetState || createEmptySessionState('');
     // Fallback for GET /_studio/context: read snapshot_file from out-of-workspace runtime_dir.
     if (req.method === 'GET' && pathname === '/_studio/context') {
       const candidateFiles = [];
-      if (state.snapshot_file) {
-        candidateFiles.push(state.snapshot_file);
-      } else if (state.runtime_dir) {
-        candidateFiles.push(path.join(state.runtime_dir, 'latest_snapshot.json'));
+      if (fallbackState.snapshot_file) {
+        candidateFiles.push(fallbackState.snapshot_file);
+      } else if (fallbackState.runtime_dir) {
+        candidateFiles.push(
+          path.join(fallbackState.runtime_dir, 'latest_snapshot.json'),
+        );
       }
+      const allowedRoots = getExpectedRuntimeRoots(options);
       for (const snapPath of candidateFiles) {
-        try {
-          if (fs.existsSync(snapPath)) {
-            const snap = JSON.parse(fs.readFileSync(snapPath, 'utf-8'));
-            sendJson(res, 200, snap);
-            return;
-          }
-        } catch (_) {}
+        const snap = readSafeSnapshotJson(
+          snapPath,
+          allowedRoots,
+          maxSnapshotBytes,
+        );
+        if (snap !== null) {
+          sendJson(res, 200, snap);
+          return;
+        }
       }
     }
     sendJson(res, 503, {
       error: 'Simulation control server is not running',
-      ...state,
+      ...fallbackState,
     });
   }
 
@@ -1981,10 +3433,30 @@ export async function startStudioSidecarServer(options = {}) {
       return true;
     }
 
-    if (req.method === 'POST' && pathname === '/_studio/ws/open') {
-      const body = await readJsonBody(req);
+    if (req.method === 'GET' && pathname === '/_studio/sessions') {
       refreshFromSessionFiles();
-      const targetPort = state.http_port;
+      const reqSession = extractRequestSession(req);
+      const resolved = resolveSession(reqSession);
+      sendJson(res, 200, {
+        requested_session: reqSession.sessionKey,
+        explicit: reqSession.explicit,
+        resolved_session: resolved.resolvedKey,
+        sessions: listActiveSessions(),
+      });
+      return true;
+    }
+
+    if (req.method === 'POST' && pathname === '/_studio/ws/open') {
+      const body = await readJsonBody(req, maxJsonBodyBytes);
+      const protoCheck = validateWsProtocols(body.protocols);
+      if (!protoCheck.ok) {
+        sendJson(res, 400, { error: 'Invalid WebSocket subprotocol' });
+        return true;
+      }
+      refreshFromSessionFiles();
+      const reqSession = extractRequestSession(req, body);
+      const resolved = resolveSession(reqSession);
+      const targetPort = resolved.state ? resolved.state.http_port : 0;
       if (!targetPort || targetPort <= 0) {
         sendJson(res, 503, { error: 'No active MuJoCo Studio session' });
         return true;
@@ -2006,10 +3478,16 @@ export async function startStudioSidecarServer(options = {}) {
         return true;
       }
       const upstreamPath = (parsedTarget.pathname || '/') + (parsedTarget.search || '');
+      if (!isSafeHttpRequestTarget(upstreamPath)) {
+        sendJson(res, 400, { error: 'Invalid WebSocket target path' });
+        return true;
+      }
       const result = await openUpstreamWsSession(
         targetPort,
         upstreamPath,
-        body.protocols,
+        protoCheck.list,
+        resolved.resolvedKey,
+        parsedTarget.pathname,
       );
       if (!result.ok) {
         sendJson(res, result.status || 502, {
@@ -2025,13 +3503,18 @@ export async function startStudioSidecarServer(options = {}) {
       const parsedReqUrl = new URL(cleanUrl, 'http://127.0.0.1');
       const sid = parsedReqUrl.searchParams.get('id') || '';
       const session = httpWsSessions.get(sid);
-      const raw = await readRawBody(req);
+      const sendLimit =
+        session && session.upstreamPathname === '/drop'
+          ? maxWsDropBodyBytes
+          : maxWsSendBodyBytes;
+      const raw = await readRawBody(req, sendLimit);
       if (!session || session.closedInfo) {
         res.writeHead(410, { 'Cache-Control': 'no-store' });
         res.end();
         return true;
       }
       session.lastSeen = Date.now();
+      touchSession(session.sessionKey);
       let off = 0;
       while (off + 5 <= raw.length) {
         const opcode = raw[off] === 0x01 ? 0x01 : 0x02;
@@ -2054,13 +3537,14 @@ export async function startStudioSidecarServer(options = {}) {
       const parsedReqUrl = new URL(cleanUrl, 'http://127.0.0.1');
       const sid = parsedReqUrl.searchParams.get('id') || '';
       const session = httpWsSessions.get(sid);
-      await readRawBody(req);
+      await readRawBody(req, maxWsPollBodyBytes);
       if (!session) {
         res.writeHead(410, { 'Cache-Control': 'no-store' });
         res.end();
         return true;
       }
       session.lastSeen = Date.now();
+      touchSession(session.sessionKey);
       if (session.activePollFinish) {
         const prevFinish = session.activePollFinish;
         session.activePollFinish = null;
@@ -2160,7 +3644,7 @@ export async function startStudioSidecarServer(options = {}) {
     if (req.method === 'POST' && pathname === '/_studio/ws/close') {
       const parsedReqUrl = new URL(cleanUrl, 'http://127.0.0.1');
       const sid = parsedReqUrl.searchParams.get('id') || '';
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, maxJsonBodyBytes);
       const session = httpWsSessions.get(sid);
       if (session) {
         session.closeFromClient(body.code, body.reason);
@@ -2171,16 +3655,22 @@ export async function startStudioSidecarServer(options = {}) {
     }
 
     if (req.method === 'GET' && pathname === '/_studio/events') {
+      refreshFromSessionFiles();
+      const reqSession = extractRequestSession(req);
+      const resolved = resolveSession(reqSession);
+      const targetState =
+        resolved.state || createEmptySessionState(reqSession.sessionKey);
       const parsedEventsUrl = new URL(cleanUrl, 'http://127.0.0.1');
       if (parsedEventsUrl.searchParams.get('poll') === '1') {
         const sinceParam = parsedEventsUrl.searchParams.get('since');
         const since = sinceParam !== null ? Number(sinceParam) : eventSeq;
+        const history = eventHistoryBySession.get(resolved.resolvedKey || '') || [];
         const events = Number.isFinite(since)
-          ? eventHistory
+          ? history
               .filter((item) => item.seq > since)
               .map((item) => item.payload)
           : [];
-        sendJson(res, 200, { seq: eventSeq, state, events });
+        sendJson(res, 200, { seq: eventSeq, state: targetState, events });
         return true;
       }
       res.writeHead(200, {
@@ -2188,33 +3678,88 @@ export async function startStudioSidecarServer(options = {}) {
         'Cache-Control': 'no-cache, no-transform',
         'Connection': 'keep-alive',
       });
-      res.write(`data: ${JSON.stringify({ event: 'connected', ...state })}\n\n`);
-      sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
+      res.write(
+        `data: ${JSON.stringify({ event: 'connected', ...targetState })}\n\n`,
+      );
+      const client = {
+        res,
+        requestedKey: reqSession.sessionKey,
+        explicit: reqSession.explicit,
+      };
+      sseClients.add(client);
+      req.on('close', () => sseClients.delete(client));
       return true;
     }
 
     if (req.method === 'POST' && pathname === '/_studio/notify') {
-      const body = await readJsonBody(req);
-      updateSessionState(body);
-      broadcastSse({
-        event: body.event || 'notify',
-        ...state,
-        ...body,
+      const body = await readJsonBody(req, maxJsonBodyBytes);
+      if (body && body.event === 'session_started') {
+        const startedSid = sanitizeSessionId(body.session_id || '');
+        if (startedSid) {
+          evictedDiskSnapshots.delete(startedSid);
+        }
+      }
+      const updated = updateSessionState(body);
+      if (updated.accepted) {
+        const isLifecycleEvent =
+          body.event === 'session_started' || body.event === 'session_stopped';
+        if (isLifecycleEvent || updated.changed) {
+          if (updated.sessionId) {
+            diskBackedSessionPids.delete(updated.sessionId);
+          } else {
+            diskBackedLegacyPid = null;
+          }
+        }
+        const { control_token: _ignoredControlToken, ...safeBody } = body;
+        void _ignoredControlToken;
+        broadcastSse(
+          {
+            ...safeBody,
+            ...updated.state,
+            event: body.event || 'notify',
+            session_id: updated.sessionId,
+          },
+          updated.sessionId,
+        );
+        if (body.event === 'session_started' && updated.sessionId) {
+          await enforceMaxSessions(updated.sessionId);
+        }
+      }
+      sendJson(res, 200, {
+        ok: true,
+        ignored: !updated.accepted,
+        session_id: updated.sessionId,
+        state: updated.state,
       });
-      sendJson(res, 200, { ok: true, state });
       return true;
     }
 
     if (req.method === 'GET' && pathname === '/_studio/status') {
       refreshFromSessionFiles();
-      if (state.control_port > 0) {
-        proxyHttpToPort(req, res, state.control_port, '/_studio/status', {
+      const reqSession = extractRequestSession(req);
+      const resolved = resolveSession(reqSession);
+      const parsedStatusUrl = new URL(cleanUrl, 'http://127.0.0.1');
+      const isProbe =
+        parsedStatusUrl.searchParams.get('probe') === '1' ||
+        parsedStatusUrl.searchParams.get('probe') === 'true';
+      if (!isProbe && resolved.state && resolved.state.http_port > 0) {
+        touchSession(resolved.resolvedKey);
+      }
+      const targetState =
+        resolved.state || createEmptySessionState(reqSession.sessionKey);
+      if (targetState.control_port > 0) {
+        const upstreamStatusPath = isProbe
+          ? '/_studio/status?probe=1'
+          : '/_studio/status';
+        proxyHttpToPort(req, res, targetState.control_port, upstreamStatusPath, {
+          reqSession,
+          loopbackControl: true,
+          controlToken: getSessionControlToken(resolved.resolvedKey, targetState),
           onError: () =>
             sendJson(res, 200, {
               ok: false,
               daemon_connected: false,
-              ...state,
+              ...targetState,
             }),
         });
         return true;
@@ -2222,7 +3767,7 @@ export async function startStudioSidecarServer(options = {}) {
       sendJson(res, 200, {
         ok: false,
         daemon_connected: false,
-        ...state,
+        ...targetState,
       });
       return true;
     }
@@ -2233,13 +3778,24 @@ export async function startStudioSidecarServer(options = {}) {
       pathname === '/_studio/reload'
     ) {
       refreshFromSessionFiles();
-      if (state.control_port > 0) {
-        proxyHttpToPort(req, res, state.control_port, cleanUrl, {
-          onError: () => serveContextFallbackOr503(req, res, pathname),
+      const reqSession = extractRequestSession(req);
+      const resolved = resolveSession(reqSession);
+      if (resolved.state && resolved.state.http_port > 0) {
+        touchSession(resolved.resolvedKey);
+      }
+      const targetState =
+        resolved.state || createEmptySessionState(reqSession.sessionKey);
+      if (targetState.control_port > 0) {
+        proxyHttpToPort(req, res, targetState.control_port, cleanUrl, {
+          reqSession,
+          loopbackControl: true,
+          controlToken: getSessionControlToken(resolved.resolvedKey, targetState),
+          onError: () =>
+            serveContextFallbackOr503(req, res, pathname, targetState),
         });
         return true;
       }
-      serveContextFallbackOr503(req, res, pathname);
+      serveContextFallbackOr503(req, res, pathname, targetState);
       return true;
     }
 
@@ -2285,13 +3841,50 @@ export async function startStudioSidecarServer(options = {}) {
     const qIndex = rawUrl.indexOf('?');
     const pathname = qIndex === -1 ? rawUrl : rawUrl.slice(0, qIndex);
 
-    // Allow unauthenticated local POST /_studio/notify from studiod.py on loopback.
-    if (pathname !== '/_studio/notify' && !verifySidecarAuth(req, expectedToken)) {
+    // Authenticate local POST /_studio/notify from studiod.py and reject any
+    // browser cross-origin or non-JSON requests.
+    const isNotifyPost =
+      req.method === 'POST' && pathname === '/_studio/notify';
+    if (isNotifyPost) {
+      if (req.headers.origin) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Forbidden: cross-origin notify rejected');
+        return;
+      }
+      if (!isLoopbackHostHeader(req.headers.host)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('Forbidden: non-loopback Host header rejected');
+        return;
+      }
+      const contentType = String(
+        req.headers['content-type'] || '',
+      ).toLowerCase();
+      if (!contentType.includes('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'text/plain' });
+        res.end('Unsupported Media Type: expected application/json');
+        return;
+      }
+      if (requireNotifyToken) {
+        const providedTok = Buffer.from(
+          String(req.headers['x-studio-notify-token'] || ''),
+          'utf-8',
+        );
+        const expectedTokBuf = Buffer.from(notifyToken, 'utf-8');
+        if (
+          providedTok.length !== expectedTokBuf.length ||
+          !crypto.timingSafeEqual(providedTok, expectedTokBuf)
+        ) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' });
+          res.end('Forbidden: invalid or missing notify token');
+          return;
+        }
+      }
+    } else if (!verifySidecarAuth(req, expectedToken)) {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
       res.end('Forbidden: invalid or missing sidecar token');
       return;
     }
-    if (pathname !== '/_studio/notify') {
+    if (!isNotifyPost) {
       markUiActivity();
     }
 
@@ -2313,13 +3906,53 @@ export async function startStudioSidecarServer(options = {}) {
     const cleanUrl = stripSidecarAuthParams(rawUrl);
 
     if (pathname.startsWith('/_studio/')) {
-      const handled = await handleCustomStudioRoutes(req, res, pathname, cleanUrl);
-      if (handled) return;
+      try {
+        const handled = await handleCustomStudioRoutes(
+          req,
+          res,
+          pathname,
+          cleanUrl,
+        );
+        if (handled) return;
+      } catch (err) {
+        if (err && err.code === 'PAYLOAD_TOO_LARGE') {
+          if (!res.headersSent) {
+            const payload = Buffer.from(
+              JSON.stringify({ error: 'Payload too large' }, null, 2),
+              'utf-8',
+            );
+            res.writeHead(413, {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Length': String(payload.length),
+              'Cache-Control': 'no-store',
+              'Connection': 'close',
+            });
+            res.end(payload);
+          }
+          req.resume();
+          const closeTimer = setTimeout(() => {
+            if (!req.complete && !req.destroyed) {
+              req.destroy();
+            }
+          }, 250);
+          if (typeof closeTimer.unref === 'function') closeTimer.unref();
+          return;
+        }
+        if (!res.headersSent) {
+          sendJson(res, 500, { error: 'Internal sidecar error' });
+        } else {
+          res.end();
+        }
+        return;
+      }
     }
 
     refreshFromSessionFiles();
+    const reqSession = extractRequestSession(req);
+    const resolved = resolveSession(reqSession);
+    const targetState = resolved.state;
     const isHtmlEntry = pathname === '/' || pathname === '/index.html';
-    if (state.http_port <= 0) {
+    if (!targetState || targetState.http_port <= 0) {
       if (isHtmlEntry) {
         serveStandbyHtml(req, res);
       } else {
@@ -2327,16 +3960,21 @@ export async function startStudioSidecarServer(options = {}) {
       }
       return;
     }
+    touchSession(resolved.resolvedKey);
 
     if (isHtmlEntry) {
-      proxyHttpToPort(req, res, state.http_port, '/', {
+      proxyHttpToPort(req, res, targetState.http_port, '/', {
         transformHtml: true,
+        reqSession,
         onError: () => serveStandbyHtml(req, res),
       });
       return;
     }
 
-    proxyHttpToPort(req, res, state.http_port, cleanUrl, false);
+    proxyHttpToPort(req, res, targetState.http_port, cleanUrl, {
+      transformHtml: false,
+      reqSession,
+    });
   });
 
   // Tunnel binary WebSocket upgrades (/state, /ui, /drop) to WebViewer.
@@ -2348,7 +3986,9 @@ export async function startStudioSidecarServer(options = {}) {
     }
 
     refreshFromSessionFiles();
-    const targetPort = state.http_port;
+    const reqSession = extractRequestSession(req);
+    const resolved = resolveSession(reqSession);
+    const targetPort = resolved.state ? resolved.state.http_port : 0;
     if (!targetPort || targetPort <= 0) {
       clientSocket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
       clientSocket.destroy();
@@ -2357,21 +3997,22 @@ export async function startStudioSidecarServer(options = {}) {
 
     clientSocket.setNoDelay(true);
     const cleanPath = stripSidecarAuthParams(req.url || '/');
-    const tunnelKey = tunnelKeyFor(cleanPath);
+    const hasUnsafeHeader = req.rawHeaders.some((h) => /[\r\n\0]/.test(h));
+    if (!isSafeHttpRequestTarget(cleanPath) || hasUnsafeHeader) {
+      clientSocket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+    const tunnelKey = tunnelKeyFor(cleanPath, targetPort);
+    const releaseViewer = addActiveViewer(resolved.resolvedKey);
     const upstreamSocket = net.connect(
       { host: '127.0.0.1', port: targetPort },
       () => {
         upstreamSocket.setNoDelay(true);
         const lines = [`${req.method || 'GET'} ${cleanPath} HTTP/${req.httpVersion || '1.1'}`];
+        // Pass headers through unchanged, `Host` too (see proxyHttpToPort).
         for (let i = 0; i < req.rawHeaders.length; i += 2) {
-          const k = req.rawHeaders[i];
-          const v = req.rawHeaders[i + 1];
-          const lower = k.toLowerCase();
-          if (lower === 'host') {
-            lines.push(`Host: 127.0.0.1:${targetPort}`);
-          } else {
-            lines.push(`${k}: ${v}`);
-          }
+          lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
         }
         lines.push('', '');
         upstreamSocket.write(lines.join('\r\n'));
@@ -2384,14 +4025,19 @@ export async function startStudioSidecarServer(options = {}) {
     );
 
     const teardown = () => {
+      activeUpgradeTeardowns.delete(teardown);
       if (tunnelKey && wsTunnels.get(tunnelKey) === teardown) {
         wsTunnels.delete(tunnelKey);
       }
+      releaseViewer();
       upstreamSocket.destroy();
       clientSocket.destroy();
     };
+    activeUpgradeTeardowns.add(teardown);
     upstreamSocket.on('error', teardown);
     clientSocket.on('error', teardown);
+    upstreamSocket.on('end', teardown);
+    clientSocket.on('end', teardown);
     upstreamSocket.on('close', teardown);
     clientSocket.on('close', teardown);
 
@@ -2411,21 +4057,57 @@ export async function startStudioSidecarServer(options = {}) {
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : 0;
 
-  // Publish sidecar info files so `studiod.py` can auto-discover `/_studio/notify`.
-  const sidecarInfoPayload = JSON.stringify(
-    {
-      web_port: actualPort,
-      pid: process.pid,
-      started_at: Date.now(),
-    },
-    null,
-    2,
-  );
+  // Publish 0o600 sidecar info files so `studiod.py` can auto-discover
+  // `/_studio/notify` and its per-user `notify_token`. Omit `pid` when running
+  // inside an isolated Linux PID namespace so a host `studiod.py` does not
+  // check a namespace-local PID against the host process table.
+  const sidecarInfo = {
+    web_port: actualPort,
+    started_at: Date.now(),
+    notify_token: notifyToken,
+  };
+  if (!isolatedPidNamespace) {
+    sidecarInfo.pid = process.pid;
+  }
+  const sidecarInfoPayload = JSON.stringify(sidecarInfo, null, 2);
   for (const sidecarInfoPath of getSidecarInfoPaths(options)) {
+    let tmpInfoPath = '';
     try {
-      fs.mkdirSync(path.dirname(sidecarInfoPath), { recursive: true });
-      fs.writeFileSync(sidecarInfoPath, sidecarInfoPayload, 'utf-8');
-    } catch (_) {}
+      const parentDir = path.dirname(sidecarInfoPath);
+      fs.mkdirSync(parentDir, { recursive: true });
+      try {
+        const existing = fs.lstatSync(sidecarInfoPath);
+        if (existing.isSymbolicLink() || !existing.isFile()) continue;
+        if (
+          typeof process.getuid === 'function' &&
+          existing.uid !== process.getuid()
+        ) {
+          continue;
+        }
+      } catch (_) {}
+      tmpInfoPath = path.join(
+        parentDir,
+        `.${path.basename(sidecarInfoPath)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`,
+      );
+      fs.writeFileSync(tmpInfoPath, sidecarInfoPayload, {
+        encoding: 'utf-8',
+        mode: 0o600,
+        flag: 'wx',
+      });
+      if (process.platform !== 'win32') {
+        try {
+          fs.chmodSync(tmpInfoPath, 0o600);
+        } catch (_) {}
+      }
+      fs.renameSync(tmpInfoPath, sidecarInfoPath);
+      tmpInfoPath = '';
+    } catch (_) {
+      if (tmpInfoPath) {
+        try {
+          fs.unlinkSync(tmpInfoPath);
+        } catch (_) {}
+      }
+    }
   }
 
   // Emit handshake JSON line expected by SidecarManager when running standalone.
@@ -2437,19 +4119,28 @@ export async function startStudioSidecarServer(options = {}) {
     server,
     port: actualPort,
     state,
+    sessions,
     close: () =>
       new Promise((resolve) => {
         clearInterval(pollInterval);
         clearInterval(wsSessionReaperInterval);
+        for (const td of Array.from(activeUpgradeTeardowns)) {
+          try {
+            td();
+          } catch (_) {}
+        }
+        activeUpgradeTeardowns.clear();
         for (const sess of httpWsSessions.values()) {
           try {
             sess.destroyImmediate();
           } catch (_) {}
         }
         httpWsSessions.clear();
+        activeViewersBySession.clear();
+        controlTokensBySession.clear();
         for (const c of sseClients) {
           try {
-            c.end();
+            c.res.end();
           } catch (_) {}
         }
         sseClients.clear();
