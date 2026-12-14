@@ -49,7 +49,7 @@ Canonical MJCF composition (`fr3_mjcf.build_fr3_duo_mjcf()`):
 
 ## 3. Robotiq 2F-85 USB/RS-485 Modbus RTU Specifications
 
-*   **Serial transport:** `115200` baud, `8N1`, parity `None`, default Modbus slave ID `9`; bind via `/dev/serial/by-id/usb-...` symlinks.
+*   **Serial transport:** `115200` baud, `8N1`, parity `None`, default Modbus unit ID `9`; bind via `/dev/serial/by-id/usb-...` symlinks.
 *   **Registers:**
     *   Write (`0x10`, `0x03E8`..`0x03EA`, 3 registers / 6 bytes): byte 0 `rACT | (rGTO << 3)`, byte 3 `rPR` (`0..255`), byte 4 `rSP` (`0..255`), byte 5 `rFR` (`0..255`).
     *   Read (`0x04`, `0x07D0`..`0x07D2`, 3 registers / 6 bytes): byte 0 `gACT`, `gGTO`, `gSTA`, `gOBJ` (`(b0 >> 6) & 0x03`: `0`=moving, `1`=outer contact, `2`=inner object stall, `3`=at requested target), byte 2 `gFLT`, byte 3 `gPR`, byte 4 `gPO` (`0..255`), byte 5 `gCU` (`10 * raw mA`).

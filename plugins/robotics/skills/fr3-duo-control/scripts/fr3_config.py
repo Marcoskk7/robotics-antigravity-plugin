@@ -58,7 +58,7 @@ class ArmConfig:
       default_factory=lambda: list(fr3_mjcf.DEFAULT_REST_POSE_RAD["left"])
   )
   gripper_port: str = ""
-  gripper_slave_id: int = robotiq_gripper_controller.DEFAULT_SLAVE_ID
+  gripper_unit_id: int = robotiq_gripper_controller.DEFAULT_UNIT_ID
   gripper_baudrate: int = robotiq_gripper_controller.DEFAULT_BAUDRATE
 
 
@@ -189,8 +189,8 @@ def _overlay_arm_config(arm: ArmConfig, raw: Mapping[str, Any]) -> None:
     arm.rest_pose_rad = [float(x) for x in raw_rest]
   if "gripper_port" in raw and raw["gripper_port"] is not None:
     arm.gripper_port = str(raw["gripper_port"])
-  if "gripper_slave_id" in raw and raw["gripper_slave_id"] is not None:
-    arm.gripper_slave_id = int(raw["gripper_slave_id"])
+  if "gripper_unit_id" in raw and raw["gripper_unit_id"] is not None:
+    arm.gripper_unit_id = int(raw["gripper_unit_id"])
   if "gripper_baudrate" in raw and raw["gripper_baudrate"] is not None:
     arm.gripper_baudrate = int(raw["gripper_baudrate"])
 

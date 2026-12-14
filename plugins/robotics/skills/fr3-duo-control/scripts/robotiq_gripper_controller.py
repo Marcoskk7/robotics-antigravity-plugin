@@ -14,7 +14,7 @@
 
 """Modbus RTU driver for Robotiq 2F-85/2F-140/Hand-E grippers.
 
-Communicates over RS-485 USB-serial adapters at 115200 8N1 (default slave ID 9)
+Communicates over RS-485 USB-serial adapters at 115200 8N1 (default unit ID 9)
 using standard Modbus RTU function codes 0x10 (Preset Multiple Registers at
 0x03E8) and 0x04 (Read Input Registers at 0x07D0).
 """
@@ -37,7 +37,7 @@ try:
 except ImportError:
   serial: Any = None
 
-DEFAULT_SLAVE_ID = 9
+DEFAULT_UNIT_ID = 9
 DEFAULT_BAUDRATE = 115200
 DEADTIME_S = 0.160
 EMPTY_CLOSE_MIN_RATIO = 0.80
@@ -75,11 +75,11 @@ def raw_to_closure(raw_0_to_255: int) -> float:
 
 
 def build_write_registers_frame(
-    slave_id: int, start_reg: int, values: Sequence[int]
+    unit_id: int, start_reg: int, values: Sequence[int]
 ) -> bytes:
   """Builds a Modbus RTU function 0x10 (Preset Multiple Registers) frame."""
-  if not 0 <= int(slave_id) <= 247:
-    raise ValueError(f"Invalid Modbus slave_id: {slave_id}")
+  if not 0 <= int(unit_id) <= 247:
+    raise ValueError(f"Invalid Modbus unit_id: {unit_id}")
   if not 0 <= int(start_reg) <= 0xFFFF:
     raise ValueError(f"Invalid start_reg: {start_reg:#x}")
   reg_values = [int(v) & 0xFFFF for v in values]
@@ -89,7 +89,7 @@ def build_write_registers_frame(
   count = len(reg_values)
   byte_count = count * 2
   header = struct.pack(
-      ">BBHHB", int(slave_id), 0x10, int(start_reg), count, byte_count
+      ">BBHHB", int(unit_id), 0x10, int(start_reg), count, byte_count
   )
   body = b"".join(struct.pack(">H", reg) for reg in reg_values)
   payload = header + body
@@ -98,18 +98,18 @@ def build_write_registers_frame(
 
 
 def build_read_input_registers_frame(
-    slave_id: int, start_reg: int, count: int
+    unit_id: int, start_reg: int, count: int
 ) -> bytes:
   """Builds a Modbus RTU function 0x04 (Read Input Registers) frame."""
-  if not 0 <= int(slave_id) <= 247:
-    raise ValueError(f"Invalid Modbus slave_id: {slave_id}")
+  if not 0 <= int(unit_id) <= 247:
+    raise ValueError(f"Invalid Modbus unit_id: {unit_id}")
   if not 0 <= int(start_reg) <= 0xFFFF:
     raise ValueError(f"Invalid start_reg: {start_reg:#x}")
   if not 1 <= int(count) <= 125:
     raise ValueError(f"Invalid register count: {count}")
 
   payload = struct.pack(
-      ">BBHH", int(slave_id), 0x04, int(start_reg), int(count)
+      ">BBHH", int(unit_id), 0x04, int(start_reg), int(count)
   )
   crc = crc16_modbus(payload)
   return payload + struct.pack("<H", crc)
@@ -572,7 +572,7 @@ class RobotiqGripper:
       port: str,
       *,
       baudrate: int = DEFAULT_BAUDRATE,
-      slave_id: int = DEFAULT_SLAVE_ID,
+      unit_id: int = DEFAULT_UNIT_ID,
       timeout_s: float = 0.2,
       serial_factory: Any = None,
       dry_run: bool = False,
@@ -580,7 +580,7 @@ class RobotiqGripper:
     """Initializes Modbus RTU connection settings for a Robotiq gripper."""
     self.port = str(port)
     self.baudrate = int(baudrate)
-    self.slave_id = int(slave_id)
+    self.unit_id = int(unit_id)
     self.timeout_s = float(timeout_s)
     self._serial_factory = serial_factory
     self.dry_run = bool(dry_run)
@@ -661,10 +661,10 @@ class RobotiqGripper:
           f"{expected_len} bytes, received {len(response)} bytes "
           f"({response.hex()})"
       )
-    if response[0] != self.slave_id:
+    if response[0] != self.unit_id:
       raise RuntimeError(
-          f"Unexpected Modbus slave ID {response[0]} "
-          f"(expected {self.slave_id})"
+          f"Unexpected Modbus unit ID {response[0]} "
+          f"(expected {self.unit_id})"
       )
     if response[1] & 0x80:
       exc_code = response[2] if len(response) > 2 else -1
@@ -692,7 +692,7 @@ class RobotiqGripper:
   ) -> None:
     self._require_live_connection("actuation")
     frame = build_write_registers_frame(
-        self.slave_id, ACTION_REG_START, (reg0, reg1, reg2)
+        self.unit_id, ACTION_REG_START, (reg0, reg1, reg2)
     )
     with self._lock:
       resp = self._transact_unlocked(frame, expected_len=8)
@@ -717,7 +717,7 @@ class RobotiqGripper:
     if self._serial is None:
       self.connect()
     frame = build_read_input_registers_frame(
-        self.slave_id, STATUS_REG_START, count=3
+        self.unit_id, STATUS_REG_START, count=3
     )
     with self._lock:
       resp = self._transact_unlocked(frame, expected_len=11)

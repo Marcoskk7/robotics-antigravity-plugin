@@ -457,7 +457,7 @@ class Fr3DuoRealBackend:
           gripper = robotiq_gripper_controller.RobotiqGripper(
               port=g_port,
               baudrate=int(arm_cfg.gripper_baudrate),
-              slave_id=int(arm_cfg.gripper_slave_id),
+              unit_id=int(arm_cfg.gripper_unit_id),
           )
           gripper.connect()
           self.grippers[side] = gripper
