@@ -1,0 +1,57 @@
+{
+  "asset": "xarm6_ufactory",
+  "source": "FYP/assets/dualxarm_description (xArm6, BSD-3-Clause) + MuJoCo Menagerie ufactory_xarm7/hand.xml (UFACTORY xArm Gripper, BSD-3-Clause)",
+  "license": "BSD-3-Clause",
+  "sources": {
+    "arm_urdf": {
+      "path": "assets/dualxarm_description/urdf/dualxarm_relative_paths.urdf",
+      "sha256": "9bc2363fc1cc037e07dd18d10787515f7655f6eb8d3aaea3338c3f615f2074b8"
+    },
+    "arm_package": {
+      "path": "assets/dualxarm_description/package.xml",
+      "sha256": "de16d3399dc8edfd4ebc06d1e7aa73f2b58736d8fcafa323b55c58e76fecbb81"
+    },
+    "gripper_hand_xml": {
+      "url": "https://github.com/google-deepmind/mujoco_menagerie/tree/main/ufactory_xarm7",
+      "sha256": "2b404c4470c7998003f573cfc90c4fb513ef1b4d34b2fddccecbd3ef4a0e91a2"
+    },
+    "gripper_license": {
+      "path": "menagerie/ufactory_xarm7/LICENSE",
+      "sha256": "4fe659325706d0fc41592c8743d085a0bdf778056249f2a108943d22be916fb2"
+    }
+  },
+  "repository": "Marcoskk7/robotics-antigravity-plugin",
+  "revision": "main",
+  "path": "assets/xarm6_ufactory",
+  "files": {
+    "LICENSE": "4fe659325706d0fc41592c8743d085a0bdf778056249f2a108943d22be916fb2",
+    "SOURCE_package.xml": "de16d3399dc8edfd4ebc06d1e7aa73f2b58736d8fcafa323b55c58e76fecbb81",
+    "meshes/stand_link.stl": "1445c00ac9b2aabe6dff9da512319bb9d3c7124f88f77ad88c94ecff9503e71f",
+    "meshes/stand_link_col.stl": "386e4e7018c066e58898f4e2bf758cf24da3821924481874626fc329d0b08930",
+    "meshes/table.stl": "eb64e8a01ed9260f9ef5df2c0e277534bf88ede27ee25d63313f10300899765a",
+    "meshes/table_col.stl": "b5f7db76679c7e3c6c2caea67cb5465a365cef7e814c1d474ba956e2a23d2411",
+    "meshes/xarm6_link1.stl": "514e6873dd47b52ee181cda86d76c18a96a166829f7febaf531384c49b8dadef",
+    "meshes/xarm6_link1_col.stl": "52227167f8058a189388b69c32629d52cdfaaa9462176ab8c2ad475013e4deb7",
+    "meshes/xarm6_link2.stl": "d32a4298f7a40bcb47500fa424ae4efd5a6dbf0c632c2e25de92b8a0d8e9f2f0",
+    "meshes/xarm6_link2_col.stl": "44710ec378a4cfee70e908135fdb1bdcfb96074bd79f809d7f4601231559a7df",
+    "meshes/xarm6_link3.stl": "2b3ac1544b757da7cf82687bbcd23c2ffee532065cd8f56af23824e6af11cd8c",
+    "meshes/xarm6_link3_col.stl": "f6345fc9042eca82bc58dcfdae8b1511cb13dd25ddb38b780b7b25dfaefdd76d",
+    "meshes/xarm6_link4.stl": "abe6d9c7ad308a2f7751159f98fa566609eaa93d0dda82907270a9f1c2137957",
+    "meshes/xarm6_link4_col.stl": "adfe8314af6b1634c21662e022ae175fcedb2be0b49df4ae52988c5131ec0b51",
+    "meshes/xarm6_link5.stl": "12407bd261987452a9949970ae09a386f334e993af86f7cd5118ee787611c571",
+    "meshes/xarm6_link5_col.stl": "57bbd2994995dec7375c1cf20d61fbb454a34d404c611916699ff085b7e43dff",
+    "meshes/xarm6_link6.stl": "ac4ca159596d5dbba5c0dc277ac4bc7443b3957708d45d9368822fbf89f872f6",
+    "meshes/xarm6_link6_col.stl": "db78371e9c48c5503d6cd2f45824d137b0e458c2e30f8d3eab460a563f8de042",
+    "meshes/xarm6_link_base.stl": "8c8ab6eec64c9a549e71b4c8aee5e1017a66d2535c2a0f3e47999e3101c0f232",
+    "meshes/xarm6_link_base_col.stl": "f38bcae360d9df7787991bc017a3064ce2445a2470d78361bbac3b8286b7969f",
+    "meshes/xgripper_base_link.stl": "cdaa4cff22f7c9cff05c6a8ed32f94fd2b11a69d37dd97a159ccee2d8dd32f13",
+    "meshes/xgripper_left_finger.stl": "a44756eb72f9c214cb37e61dc209cd7073fdff3e4271a7423476ef6fd090d2d4",
+    "meshes/xgripper_left_inner_knuckle.stl": "e8e48692ad26837bb3d6a97582c89784d09948fc09bfe4e5a59017859ff04dac",
+    "meshes/xgripper_left_outer_knuckle.stl": "501665812b08d67e764390db781e839adc6896a9540301d60adf606f57648921",
+    "meshes/xgripper_right_finger.stl": "c5dee87c7f37baf554b8456ebfe0b3e8ed0b22b8938bd1add6505c2ad6d32c7d",
+    "meshes/xgripper_right_inner_knuckle.stl": "b41dd2c2c550281bf78d7cc6fa117b14786700e5c453560a0cb5fd6dfa0ffb3e",
+    "meshes/xgripper_right_outer_knuckle.stl": "75ca1107d0a42a0f03802a9a49cab48419b31851ee8935f8f1ca06be1c1c91e8",
+    "xarm6_dual.xml": "f0c39aa0152f23358dc28461b0da15c5789c6a20d78e9c9fd1390b88eedcec38",
+    "xarm6_single.xml": "cb6d2ccb72c2f4bff302c13475189e341134b688dc1509a319d3ee4e8609d47c"
+  }
+}
