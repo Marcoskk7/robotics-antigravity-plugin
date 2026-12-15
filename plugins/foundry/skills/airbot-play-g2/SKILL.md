@@ -1,0 +1,104 @@
+---
+name: airbot-play-g2
+description: >-
+  AIRBOT Play six-axis arm with the G2 two-finger gripper in MuJoCo, as a
+  single-arm model or a dual-arm tabletop setup: on-demand MJCF asset
+  resolution with SHA-256 verification, a robot adapter (joint indices,
+  gripper opening, TCP IK), and a cube-grasp probe. Use when simulating or
+  composing tasks for AIRBOT Play + G2. Don't use for hardware bring-up or
+  other robots.
+metadata:
+  publisher: foundry
+---
+
+# AIRBOT Play + G2 (`airbot_play_g2`)
+
+Robot capability skill for the AIRBOT Play arm with the G2 two-finger gripper.
+Two MJCF variants ship in the same asset bundle and share the same 34 STLs:
+
+- `single`: `airbot_play_g2.xml`, one arm at the origin.
+- `dual`: `airbot_dual.xml`, left/right arms mounted at `(0, ±0.2785, 0.0049)`
+  with their wrist cameras and a world ZED camera; table top is `z = 0`.
+
+The asset lives outside the plugin tree at `assets/airbot_play_g2` in the
+repository and is fetched into a local cache on first use, with every file
+verified against `references/provenance.json` (SHA-256).
+
+## Asset loading
+
+```python
+import sys
+sys.path.insert(0, "<plugin>/skills/airbot-play-g2/scripts")
+from airbot_mjcf import resolve_airbot_xml
+
+xml_path = resolve_airbot_xml()          # single -> cached, hash-verified airbot_play_g2.xml
+xml_path = resolve_airbot_xml("dual")    # dual   -> cached, hash-verified airbot_dual.xml
+```
+
+- Default cache: `$XDG_CACHE_HOME/foundry/assets/airbot_play_g2` or
+  `~/.cache/foundry/assets/airbot_play_g2`.
+- Overrides: `FOUNDRY_ASSET_CACHE` (cache root), `FOUNDRY_ASSET_BASE_URL`
+  (base URL, e.g. a local `file://` mirror), `FOUNDRY_ASSET_REVISION`.
+- Any mishash or download failure raises; files are never used unverified.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `scripts/airbot_mjcf.py` | On-demand fetch + SHA-256 verification of the MJCF bundle |
+| `scripts/airbot_robot.py` | `robot_spec(variant)` and `Robot`/`Arm`: joint/actuator indices, TCP site, finger pads, `opening(data)`, `ik(position, rotation, start)`, ready pose |
+| `scripts/grasp_probe.py` | Cube-grasp probe (`build_model`, `run_seed`, `run_dual_seed`) |
+| `scripts/test_airbot_play_g2.py` | Regression tests for both assets, the adapter and the probe |
+| `references/provenance.json` | SHA-256 of both XMLs and all 34 STL meshes + source metadata |
+| `references/NOTICE.md` | Source, license (Apache-2.0), local modifications |
+
+## Robot adapter
+
+```python
+from airbot_robot import Robot, robot_spec
+
+model = robot_spec().compile()        # or robot_spec("dual"); or attach it to your own MjSpec scene
+robot = Robot(model)
+data, scene = ..., ...                # your task's initial MjData
+robot.initialize(data)                # moves every arm to its ready pose, gripper open
+arm = robot.arm()                     # single: the only arm (legacy attributes also work on robot)
+# dual: arm = robot.arm("left") / robot.arm("right"), or iterate robot.arms
+width = arm.opening(data)             # net inner jaw clearance along TCP X (m)
+q, residual = arm.ik(target_pos, arm.rotation, data.qpos)
+```
+
+- Naming: single uses `joint1..6`, `gripper`, `tcp`, `g2_left_joint` /
+  `g2_right_joint`; dual prefixes everything with `left_` / `right_`
+  (`left_joint1`, `left_gripper`, `left_tcp`, `left_g2_left_joint`, ...).
+- Single keeps the legacy interface: `robot.q`, `robot.tcp`, `robot.opening(data)`,
+  `robot.ik(...)` etc. delegate to the single arm. Dual requires `robot.arm(name)`.
+- TCP frame: `tcp` site on `g2_base_link`, local offset `0 0 0.145` m; X is the
+  jaw-closing axis, Z is the approach axis. `arm.rotation = diag([-1, 1, -1])`
+  gives a top-down TCP frame (z down, x jaw-closing).
+- Gripper control: `open_ctrl = 0.072` / `close_ctrl = 0.0` from
+  `actuator_ctrlrange`; the two finger joints `g2_left_joint` / `g2_right_joint`
+  are mimic-linked by an equality constraint; joint limits for the arm are
+  `arm.limits`.
+- Ready pose: the `ready` keyframe holds `READY_Q` +
+  `GRIP_OPEN/2` fingers per arm. Single `initialize` still solves the S0 home
+  above the can position `(0.30, 0, 0.179)`; dual `initialize` uses the
+  keyframe ready pose (TCP ≈ `(0.30, ±0.28, 0.127)`).
+- MJCF fixes baked into both assets: elliptic cone with `impratio=10`, G2
+  collision meshes enabled with `condim=4`, friction `1 0.005 0.0001`,
+  two-finger self-contact excluded, `tcp` site(s) + `ready` keyframe. Dual
+  keeps the source dual model's arm/camera collision meshes enabled; the
+  single asset enables only the three G2 collision meshes.
+
+## Probe (not a judge)
+
+`run_seed(model, seed)` (single) and `run_dual_seed(model, seed)` (dual; build
+the scene with `build_model(variant="dual")`) run a top-down grasp/lift/carry
+sequence and return geometric diagnostics (`held`, `cube_z`, `cube_tcp_dist`,
+...). The `held` flag is a probe check for comparing runs only — **it is not a
+task success judge**.
+
+## Tests
+
+```bash
+python scripts/test_airbot_play_g2.py -v
+```

@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<!--
+Copyright 2026 DeepMind Technologies Limited
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MuJoCo Studio — Standby</title>
+  <script src="/preload.js"></script>
+  <style>
+    :root {
+      --bg: var(--background, #0d1117);
+      --fg: var(--foreground, #e6edf3);
+      --card-bg: var(--card, #161b22);
+      --border-col: var(--border, #30363d);
+      --accent: var(--primary, #58a6ff);
+      --muted: var(--muted-foreground, #8b949e);
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }
+    .standby-card {
+      background: var(--card-bg);
+      border: 1px solid var(--border-col);
+      border-radius: 12px;
+      max-width: 540px;
+      width: 100%;
+      padding: 28px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
+    }
+    .badge-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .badge-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pulse-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 0 rgba(88, 166, 255, 0.6);
+      animation: pulse 1.8s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(88, 166, 255, 0.6); }
+      70% { box-shadow: 0 0 0 8px rgba(88, 166, 255, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(88, 166, 255, 0); }
+    }
+    .status-label {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--accent);
+    }
+    .session-pill {
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color: var(--muted);
+      border: 1px solid var(--border-col);
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+    h1 {
+      font-size: 20px;
+      font-weight: 600;
+      margin-bottom: 8px;
+    }
+    p {
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--muted);
+      margin-bottom: 16px;
+    }
+    .code-box {
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px solid var(--border-col);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      color: var(--fg);
+      overflow-x: auto;
+      margin-bottom: 16px;
+    }
+    .sessions-box {
+      display: none;
+      border: 1px solid var(--border-col);
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 16px;
+      background: rgba(0, 0, 0, 0.16);
+    }
+    .sessions-box.visible {
+      display: block;
+    }
+    .sessions-title {
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    .session-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 0;
+      border-top: 1px solid var(--border-col);
+    }
+    .session-row:first-of-type {
+      border-top: none;
+      padding-top: 2px;
+    }
+    .session-info {
+      min-width: 0;
+      flex: 1;
+    }
+    .session-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .session-sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    button {
+      background: var(--accent);
+      color: #0d1117;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: transparent;
+      color: var(--fg);
+      border: 1px solid var(--border-col);
+      padding: 5px 10px;
+      font-size: 12px;
+    }
+    button:hover {
+      opacity: 0.9;
+    }
+    .meta {
+      font-size: 12px;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="standby-card">
+    <div class="badge-row">
+      <div class="badge-left">
+        <div class="pulse-dot"></div>
+        <span class="status-label" id="status-text">Waiting for Simulation Daemon</span>
+      </div>
+      <span class="session-pill" id="session-pill" style="display:none"></span>
+    </div>
+    <h1>MuJoCo Studio Web</h1>
+    <p>
+      This pane automatically connects to the live MuJoCo Studio simulation daemon
+      as soon as your agent starts or updates a simulation in your workspace.
+    </p>
+    <div class="code-box">
+      # Ask the agent in chat to launch a MuJoCo Studio simulation, or run:<br/>
+      python3 &lt;skill_dir&gt;/scripts/studiod.py --workspace_dir=&lt;workspace_dir&gt;
+    </div>
+    <div class="sessions-box" id="sessions-box">
+      <div class="sessions-title">Active Sessions In Other Chats</div>
+      <div id="sessions-list"></div>
+    </div>
+    <div class="actions">
+      <span class="meta" id="workspace-meta">Listening for session...</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" class="secondary" id="return-chat-btn" style="display:none">This Chat</button>
+        <button type="button" onclick="window.location.reload()">Check Now</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function() {
+      const params = new URLSearchParams(window.location.search);
+      const token = params.get('token') || params.get('_sidecar_token') || '';
+      const explicitSession = params.get('session') || '';
+      const convId = params.get('conversationId') || '';
+      const activeSessionKey = explicitSession || convId;
+      const isPeekingOtherChat = Boolean(
+        explicitSession && convId && explicitSession !== convId
+      );
+
+      function buildQuery() {
+        const q = new URLSearchParams();
+        if (token) q.set('token', token);
+        if (explicitSession) {
+          q.set('session', explicitSession);
+        } else if (convId) {
+          q.set('conversationId', convId);
+        }
+        const s = q.toString();
+        return s ? ('?' + s) : '';
+      }
+
+      if (activeSessionKey) {
+        const pill = document.getElementById('session-pill');
+        if (pill) {
+          const prefix = isPeekingOtherChat ? 'Viewing: ' : 'Chat: ';
+          pill.textContent = prefix + activeSessionKey.slice(0, 12);
+          pill.title = activeSessionKey;
+          pill.style.display = 'inline-block';
+        }
+      }
+
+      if (isPeekingOtherChat) {
+        const returnBtn = document.getElementById('return-chat-btn');
+        if (returnBtn) {
+          returnBtn.style.display = 'inline-block';
+          returnBtn.onclick = () => {
+            const next = new URLSearchParams(window.location.search);
+            next.delete('session');
+            if (token && !next.get('token') && !next.get('_sidecar_token')) {
+              next.set('token', token);
+            }
+            next.set('conversationId', convId);
+            window.location.href = '/?' + next.toString();
+          };
+        }
+      }
+
+      const qs = buildQuery();
+
+      function renderOtherSessions(data) {
+        const box = document.getElementById('sessions-box');
+        const listEl = document.getElementById('sessions-list');
+        if (!box || !listEl) return;
+        const items = (data && Array.isArray(data.sessions)) ? data.sessions : [];
+        const currentSid = (
+          data && (
+            data.resolved_session ||
+            (data.explicit && !data.requested_session ? 'default' : data.requested_session)
+          )
+        ) || activeSessionKey || 'default';
+        const others = items.filter((s) => {
+          const sid = s.session_id || 'default';
+          return sid !== currentSid;
+        });
+        if (others.length === 0) {
+          box.classList.remove('visible');
+          listEl.textContent = '';
+          return;
+        }
+        box.classList.add('visible');
+        listEl.textContent = '';
+        for (let i = 0; i < others.length; i++) {
+          const s = others[i];
+          const sid = s.session_id || 'default';
+          const row = document.createElement('div');
+          row.className = 'session-row';
+
+          const info = document.createElement('div');
+          info.className = 'session-info';
+
+          const name = document.createElement('div');
+          name.className = 'session-name';
+          name.textContent = s.workspace_name || s.workspace_dir || ('Session ' + sid);
+
+          const sub = document.createElement('div');
+          sub.className = 'session-sub';
+          const parts = [sid === 'default' ? 'default' : sid.slice(0, 12)];
+          if (s.scene_source) parts.push(s.scene_source);
+          if (s.http_port) parts.push(':' + s.http_port);
+          sub.textContent = parts.join(' \u00b7 ');
+
+          info.appendChild(name);
+          info.appendChild(sub);
+
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'secondary';
+          btn.textContent = 'View';
+          btn.onclick = () => {
+            const next = new URLSearchParams(window.location.search);
+            if (token && !next.get('token') && !next.get('_sidecar_token')) {
+              next.set('token', token);
+            }
+            if (convId) next.set('conversationId', convId);
+            next.set('session', sid);
+            window.location.href = '/?' + next.toString();
+          };
+
+          row.appendChild(info);
+          row.appendChild(btn);
+          listEl.appendChild(row);
+        }
+      }
+
+      function checkStatus() {
+        fetch('/_studio/status' + qs, { cache: 'no-store' })
+          .then((r) => r.json())
+          .then((data) => {
+            if (data && data.daemon_connected && data.http_port > 0) {
+              document.getElementById('status-text').textContent = 'Connected — Loading 3D Viewer...';
+              window.location.reload();
+            } else if (data && data.workspace_dir) {
+              document.getElementById('workspace-meta').textContent = 'Workspace: ' + data.workspace_dir;
+            }
+          })
+          .catch(() => {});
+
+        fetch('/_studio/sessions' + qs, { cache: 'no-store' })
+          .then((r) => r.json())
+          .then(renderOtherSessions)
+          .catch(() => {});
+      }
+
+      if (
+        (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+        typeof EventSource === 'function'
+      ) {
+        try {
+          const es = new EventSource('/_studio/events' + qs);
+          es.onmessage = (ev) => {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.event === 'session_started') {
+                window.location.reload();
+              }
+            } catch (_) {}
+          };
+        } catch (_) {}
+      }
+
+      setInterval(checkStatus, 1500);
+      checkStatus();
+    })();
+  </script>
+</body>
+</html>

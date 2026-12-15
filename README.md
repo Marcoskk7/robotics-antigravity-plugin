@@ -1,13 +1,13 @@
-# Robotics (`robotics-antigravity-plugin`)
+# Foundry (`foundry`, forked from `robotics-antigravity-plugin`)
 
 [![Website](https://img.shields.io/badge/website-deepmind.google-0053d6)](https://deepmind.google/models/gemini-robotics/)
 [![Discord](https://img.shields.io/badge/discord-join-5865F2)](https://discord.gg/kScuEFk44z)
-[![Discussions](https://img.shields.io/badge/discussions-GitHub-2ea44f)](https://github.com/google-deepmind/robotics-antigravity-plugin/discussions)
-[![License](https://img.shields.io/github/license/google-deepmind/robotics-antigravity-plugin)](https://github.com/google-deepmind/robotics-antigravity-plugin/blob/main/LICENSE)
+[![Discussions](https://img.shields.io/badge/discussions-GitHub-2ea44f)](https://github.com/Marcoskk7/robotics-antigravity-plugin/discussions)
+[![License](https://img.shields.io/github/license/google-deepmind/robotics-antigravity-plugin)](https://github.com/Marcoskk7/robotics-antigravity-plugin/blob/main/LICENSE)
 
 ## Advancing accessible robotics
 
-The Robotics plugin brings frontier spatial reasoning, multimodal perception,
+The Foundry plugin (forked from the Robotics plugin) brings frontier spatial reasoning, multimodal perception,
 and code generation directly into the real-time robot loop. Your agent writes
 the controller, tests it in [MuJoCo](https://mujoco.org) simulation, and runs
 the same code on a real robot arm. You can also work in simulation only, with
@@ -15,7 +15,7 @@ no robot hardware. This makes closed-loop control, rapid hardware bring-up, and
 continuous robotics applications fast and affordable enough for everyday use.
 
 <p align="center">
-  <img src="plugins/robotics/assets/infographic.png" alt="Robotics plugin loop: bring up, perceive, plan, act, and verify, with the same controller in MuJoCo simulation and on the real robot" width="100%" />
+  <img src="plugins/foundry/assets/infographic.png" alt="Robotics plugin loop: bring up, perceive, plan, act, and verify, with the same controller in MuJoCo simulation and on the real robot" width="100%" />
 </p>
 
 ## Examples
@@ -26,7 +26,7 @@ An I2RT YAM Pro arm sorts cookies from a moving conveyor belt into two boxes.
 
 Simulation (MuJoCo) | Real robot
 :-----------------: | :--------:
-<img src="plugins/robotics/assets/cookie_factory_sim.gif" alt="Cookie sorting in MuJoCo simulation" width="420" /> | <img src="plugins/robotics/assets/cookie_factory_real.gif" alt="Cookie sorting on a real I2RT YAM Pro arm" width="420" />
+<img src="plugins/foundry/assets/cookie_factory_sim.gif" alt="Cookie sorting in MuJoCo simulation" width="420" /> | <img src="plugins/foundry/assets/cookie_factory_real.gif" alt="Cookie sorting on a real I2RT YAM Pro arm" width="420" />
 
 ## Example prompts
 
@@ -66,13 +66,13 @@ Simulation (MuJoCo) | Real robot
     directory:
 
     ```bash
-    agy plugin install https://github.com/google-deepmind/robotics-antigravity-plugin
+    agy plugin install https://github.com/Marcoskk7/robotics-antigravity-plugin
     ```
 
     Or copy the plugin manually and restart Google Antigravity:
 
     ```bash
-    git clone https://github.com/google-deepmind/robotics-antigravity-plugin.git
+    git clone https://github.com/Marcoskk7/robotics-antigravity-plugin.git
     mkdir -p ~/.gemini/config/plugins
     cp -r robotics-antigravity-plugin/plugins/* ~/.gemini/config/plugins/
     ```
@@ -82,12 +82,12 @@ Simulation (MuJoCo) | Real robot
 You can also install individual skills via [`npx`](https://docs.npmjs.com/cli/commands/npx):
 
 ```bash
-npx skills add google-deepmind/robotics-antigravity-plugin
+npx skills add Marcoskk7/robotics-antigravity-plugin
 ```
 
 ### MuJoCo skills
 
-If you install the **Robotics** plugin from the Google Antigravity Marketplace,
+If you install the **Foundry** plugin from the Google Antigravity Marketplace,
 the seven [MuJoCo](https://mujoco.org) API skills (`mujoco-python`,
 `mujoco-spec-editing`, `mujoco-rendering`, `mujoco-accelerated`,
 `mujoco-parity`, `mujoco-studio`, and `mujoco-gui`) are already bundled.
@@ -110,19 +110,20 @@ environment before running.
 
 Built a cool robot or MuJoCo simulation workflow? Post a link to your example
 repository, demo video, or prompt in
-[GitHub Discussions](https://github.com/google-deepmind/robotics-antigravity-plugin/discussions)
+[GitHub Discussions](https://github.com/Marcoskk7/robotics-antigravity-plugin/discussions)
 or join the community on [Discord](https://discord.gg/kScuEFk44z).
 
 ## Repository layout
 
 ```text
 robotics-antigravity-plugin/
+├── assets/                      # On-demand fetched assets (outside the installable plugin tree)
 ├── plugins.json                 # Top-level plugin discovery manifest
 └── plugins/
-    └── robotics/                # Unified robotics plugin (perception, planning, control, sim2real, MuJoCo Studio, and robot bring-up)
+    └── foundry/                 # Foundry plugin (perception, planning, control, sim2real, MuJoCo Studio, robot bring-up, asset intake, and data flywheel)
 ```
 
-See [plugins/robotics/README.md](plugins/robotics/README.md) for the plugin
+See [plugins/foundry/README.md](plugins/foundry/README.md) for the plugin
 overview.
 
 ## Safety on real robots
@@ -136,7 +137,7 @@ overview.
 
 *   **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for our
     contribution policy, or
-    [open an issue](https://github.com/google-deepmind/robotics-antigravity-plugin/issues)
+    [open an issue](https://github.com/Marcoskk7/robotics-antigravity-plugin/issues)
     for bug reports and feature requests.
 *   **Security**: Eligibility for the
     [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security)
