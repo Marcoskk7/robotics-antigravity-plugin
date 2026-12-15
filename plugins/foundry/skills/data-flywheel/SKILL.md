@@ -46,8 +46,10 @@ task needs Robosuite / SimReady assets.
 | `scripts/frozen_judge.py` | Verify `FROZEN.sha256` and load the user-authored judge; re-verifies before every call |
 | `scripts/train_student.py` | `load_dataset`, `normalize`, `Student`, `train`, `save_checkpoint`; `TRAINING_METHODS` registry |
 | `scripts/evaluate.py` | `rollout` (closed-loop policy), `wilson`, `summarise` |
+| `scripts/lerobot_export.py` | Export a `foundry.dataset.v1` folder to local LeRobot `v3.0` format (`observation.state`, `action`) with provenance (`scripts/test_lerobot_export.py`) |
 | `scripts/test_flywheel.py` | Self-contained tests on a toy pendulum task |
 | `references/dataset-format.md` | Episode/manifest schema |
+| `references/lerobot-format.md` | foundry ↔ LeRobot feature mapping, provenance schema, loader/replay, limitations |
 | `references/examples/airbot_can/` | One worked example task (optional), seeds, and frozen user-authored judge |
 
 ## Typical pipeline
