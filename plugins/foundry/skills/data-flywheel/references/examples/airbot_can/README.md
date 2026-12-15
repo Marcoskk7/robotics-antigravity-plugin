@@ -19,9 +19,16 @@ hooks. It is an example (not a skill): the pipeline modules in
   verifies `FROZEN.sha256` before every call.
 - `train_seeds.json` (200 seeds) / `held_out_seeds.json` (50 seeds) — fixed
   seed lists.
-- `run_closed_loop.py` — single-command closed-loop runner (P0-2 + P0-1):
-  collect → replay admission → frozen-judge labels → degrade → BC training →
-  locked held-out evaluation → `results.json` + `wilson_table.md`.
+- `run_closed_loop.py` — single-command closed-loop runner and CLI entry point
+  (P0-2 + P0-1): collect → replay admission → frozen-judge labels → degrade →
+  BC training → locked held-out evaluation → `results.json` +
+  `wilson_table.md`. The implementation is split across
+  `closed_loop_common.py` (constants, recipe, asset resolution, seeds),
+  `closed_loop_data.py` (collection, replay, labels, degradations),
+  `closed_loop_student.py` (BC training, checkpoint locking, evaluation),
+  `closed_loop_report.py` (aggregation, Wilson table, provenance payloads) and
+  `closed_loop_pipeline.py` (pipeline stages); `provenance.source_sha256`
+  records hashes of all these files.
 - `test_closed_loop.py` — fast unit tests for the runner (no asset download or
   full training).
 
