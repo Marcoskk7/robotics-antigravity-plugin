@@ -1,8 +1,9 @@
 """Fetch the AIRBOT Play + G2 MJCF asset on demand and verify its hashes.
 
 The asset lives outside the plugin tree at ``assets/airbot_play_g2`` in the
-upstream repository. Files are downloaded to a local cache (default
-``~/.cache/foundry/assets/airbot_play_g2``) and checked against
+upstream repository and ships both ``airbot_play_g2.xml`` (single arm) and
+``airbot_dual.xml`` (dual arm, same meshes). Files are downloaded to a local
+cache (default ``~/.cache/foundry/assets/airbot_play_g2``) and checked against
 ``references/provenance.json`` before use.
 """
 
@@ -15,6 +16,7 @@ import urllib.request
 from pathlib import Path
 
 MANIFEST = Path(__file__).resolve().parent.parent / "references" / "provenance.json"
+VARIANTS = {"single": "airbot_play_g2.xml", "dual": "airbot_dual.xml"}
 
 
 def _cache_root() -> Path:
@@ -35,12 +37,15 @@ def _sha256(path: Path) -> str:
 
 
 def resolve_airbot_xml(
+    variant: str = "single",
     *,
     cache_dir: Path | None = None,
     base_url: str | None = None,
     revision: str | None = None,
 ) -> Path:
     """Return the local path to the verified MJCF, downloading missing files."""
+    if variant not in VARIANTS:
+        raise ValueError(f"Unknown AIRBOT variant {variant!r}; expected one of {sorted(VARIANTS)}")
     manifest = json.loads(MANIFEST.read_text())
     target = Path(cache_dir) if cache_dir is not None else asset_dir()
     rev = revision or os.environ.get("FOUNDRY_ASSET_REVISION") or manifest["revision"]
@@ -68,4 +73,4 @@ def resolve_airbot_xml(
                 f"SHA-256 mismatch for {relative}: expected {expected}, got {actual}"
             )
         path.write_bytes(payload)
-    return target / "airbot_play_g2.xml"
+    return target / VARIANTS[variant]

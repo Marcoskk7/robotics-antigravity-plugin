@@ -1,4 +1,4 @@
-"""AIRBOT Play six-axis arm + G2 two-finger gripper adapter."""
+"""AIRBOT Play six-axis arm + G2 two-finger gripper adapter, single or dual."""
 
 import mujoco
 import numpy as np
@@ -6,23 +6,26 @@ import numpy as np
 from airbot_mjcf import resolve_airbot_xml
 
 
-def robot_spec():
-    return mujoco.MjSpec.from_file(str(resolve_airbot_xml()))
+def robot_spec(variant: str = "single"):
+    return mujoco.MjSpec.from_file(str(resolve_airbot_xml(variant)))
 
 
-class Robot:
-    def __init__(self, model):
+class Arm:
+    """One AIRBOT Play arm with the G2 two-finger gripper."""
+
+    def __init__(self, model, prefix: str = ""):
         self.model = model
-        joints = [model.joint(f'joint{i}').id for i in range(1, 7)]
+        self.prefix = prefix
+        joints = [model.joint(f'{prefix}joint{i}').id for i in range(1, 7)]
         self.q = model.jnt_qposadr[joints]
         self.v = model.jnt_dofadr[joints]
-        self.arm_ctrl = np.array([model.actuator(f'joint{i}').id for i in range(1, 7)])
-        self.grip_ctrl = model.actuator('gripper').id
-        self.finger_q = np.array([model.jnt_qposadr[model.joint(f'g2_{side}_joint').id]
+        self.arm_ctrl = np.array([model.actuator(f'{prefix}joint{i}').id for i in range(1, 7)])
+        self.grip_ctrl = model.actuator(f'{prefix}gripper').id
+        self.finger_q = np.array([model.jnt_qposadr[model.joint(f'{prefix}g2_{side}_joint').id]
                                   for side in ('left', 'right')])
-        self.tcp = model.site('tcp').id
+        self.tcp = model.site(f'{prefix}tcp').id
         self.pads = [[g for g in range(model.ngeom)
-                      if model.geom_bodyid[g] == model.body(f'g2_{side}_link').id
+                      if model.geom_bodyid[g] == model.body(f'{prefix}g2_{side}_link').id
                       and model.geom_contype[g]] for side in ('left', 'right')]
         self.limits = model.actuator_ctrlrange[self.arm_ctrl] + [0.01, -0.01]
         self.open_ctrl = float(model.actuator_ctrlrange[self.grip_ctrl, 1])
@@ -32,10 +35,14 @@ class Robot:
         self.scratch = mujoco.MjData(model)
         self.scratch.qpos[self.q] = model.key('ready').qpos[self.q]
         self.scratch.qpos[self.finger_q] = self.open_ctrl / 2
-        # 安全初始 TCP 在罐顶上方，避免随机罐与 ready 指尖的初始重叠。
-        self.home_q, _ = self.ik(np.array([0.30, 0.0, 0.179]), self.rotation, self.scratch.qpos.copy())
+        if prefix == "":
+            # 单臂保留 S0 的初始 home：罐顶上方，避免随机罐与 ready 指尖初始重叠。
+            self.home_q, _ = self.ik(np.array([0.30, 0.0, 0.179]), self.rotation,
+                                     self.scratch.qpos.copy())
+        else:
+            self.home_q = model.key('ready').qpos[self.q].copy()
         for adr, side in zip(self.finger_q, ('left', 'right')):
-            self.scratch.qpos[adr] = model.joint(f'g2_{side}_joint').range[1]
+            self.scratch.qpos[adr] = model.joint(f'{prefix}g2_{side}_joint').range[1]
         mujoco.mj_forward(model, self.scratch)
         self.joint_limit_opening_m = self.opening(self.scratch)
 
@@ -82,3 +89,31 @@ class Robot:
             d.qpos[self.q] = np.clip(d.qpos[self.q] + np.clip(delta, -0.12, 0.12),
                                     self.limits[:, 0], self.limits[:, 1])
         return d.qpos[self.q].copy(), float(np.linalg.norm(residual))
+
+
+class Robot:
+    def __init__(self, model):
+        self.model = model
+        if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, 'joint1') >= 0:
+            self.variant = 'single'
+            self.arms = {'single': Arm(model, '')}
+        else:
+            self.variant = 'dual'
+            self.arms = {'left': Arm(model, 'left_'), 'right': Arm(model, 'right_')}
+
+    def __getattr__(self, name):
+        # 单臂沿用旧接口：robot.q / robot.tcp / robot.ik(...) 等直接可用。
+        if self.__dict__.get('variant') == 'single':
+            return getattr(self.arms['single'], name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def arm(self, name=None):
+        if name is not None:
+            return self.arms[name]
+        if len(self.arms) != 1:
+            raise ValueError(f'dual-arm model: pick an arm from {sorted(self.arms)}')
+        return next(iter(self.arms.values()))
+
+    def initialize(self, data):
+        for arm in self.arms.values():
+            arm.initialize(data)
