@@ -9,7 +9,7 @@ description: >-
   student policy, or running degradation comparisons. Don't use for writing a
   task judge or a task's scene/expert hooks.
 metadata:
-  publisher: foundry
+  publisher: marcos
 ---
 
 # Data Flywheel: collect → degrade → train → evaluate

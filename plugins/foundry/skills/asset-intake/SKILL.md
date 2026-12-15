@@ -9,7 +9,7 @@ description: >-
   authoring assets from scratch (use blender-creation) or for auditing MJCF
   (use mujoco-audit).
 metadata:
-  publisher: foundry
+  publisher: marcos
 ---
 
 # Asset Intake: Robosuite + SimReady → MuJoCo

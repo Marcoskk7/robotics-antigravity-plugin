@@ -8,7 +8,7 @@ description: >-
   composing tasks for AIRBOT Play + G2. Don't use for hardware bring-up or
   other robots.
 metadata:
-  publisher: foundry
+  publisher: marcos
 ---
 
 # AIRBOT Play + G2 (`airbot_play_g2`)
