@@ -20,7 +20,7 @@ history plugins, and the daemon helpers in `studiod/plugins.py`.
 
 Usage:
   - In a monorepo workspace: run target
-  `...prod/plugins/robotics:studiod`
+  `...prod/plugins/foundry:studiod`
   - Standalone Python: `python3 studiod.py --workspace_dir=<dir>` (see `--help`)
 
 This script shares its name with the `studiod/` package next to it. That is

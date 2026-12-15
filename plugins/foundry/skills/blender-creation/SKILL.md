@@ -345,7 +345,7 @@ uv run --with mujoco --with numpy --with scipy --with trimesh --with Pillow \
 import os
 import sys
 
-plugin_dir = os.environ.get("PLUGIN_DIR", "/path/to/plugins/robotics")
+plugin_dir = os.environ.get("PLUGIN_DIR", "/path/to/plugins/foundry")
 for sub in (
     "skills/blender-creation/scripts",
     "skills/mujoco-audit/scripts",

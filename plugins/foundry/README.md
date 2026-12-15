@@ -1,8 +1,8 @@
-# Robotics
+# Foundry
 
 ## Advancing accessible robotics
 
-The Robotics plugin brings frontier spatial reasoning, multimodal perception,
+The Foundry plugin (forked from the Robotics plugin) brings frontier spatial reasoning, multimodal perception,
 and code generation directly into the real-time robot loop. Your agent writes
 the controller, tests it in [MuJoCo](https://mujoco.org) simulation, and runs
 the same code on a real robot arm. You can also work in simulation only, with
