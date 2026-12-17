@@ -124,6 +124,34 @@ The runner prints the four P0-2 numbers and the Wilson table to stdout. It
 never edits the task, judge, or success thresholds to manufacture a gap; if
 a degraded gap is below 20 pp it is reported as-is.
 
+## One-page batch report
+
+After `run_closed_loop.py` has finished, from the repository root:
+
+```bash
+python plugins/foundry/skills/data-flywheel/references/examples/airbot_can/make_batch_report.py \
+  [--output-dir <output_dir>]
+```
+
+`make_batch_report.py` uses the shared `data-flywheel/scripts/batch_report.py`
+and writes, into the same output folder, `batch_report.md` plus
+`batch_report/*.png`:
+
+1. the four headline numbers (expert success rate, demonstrations, replay pass
+   rate, student held-out success per dataset) with Wilson 95% CIs;
+2. a keyframe mosaic (`batch_report/mosaic.png`): 2 expert demos, one
+   successful and one failed student held-out rollout, 6 keyframes each;
+3. a failure taxonomy (failed frozen-judge condition sets) with counts per
+   training dataset / injected failure type and one keyframe strip per
+   category.
+
+Keyframes are rendered with `mujoco.Renderer` while replaying from the
+recorded initial integration state and `ctrl` (rendered `qpos` must match the
+recorded `qpos`); student rollouts are re-run from the locked checkpoints and
+their frozen-judge verdict must match `student_evaluation.json`. On macOS no
+`MUJOCO_GL` is needed; on headless Linux set `MUJOCO_GL=egl` (or `osmesa`).
+Requires Pillow.
+
 Fast tests:
 
 ```bash
