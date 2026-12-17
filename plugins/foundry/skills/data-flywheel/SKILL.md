@@ -46,10 +46,10 @@ task needs Robosuite / SimReady assets.
 | `scripts/frozen_judge.py` | Verify `FROZEN.sha256` and load the user-authored judge; re-verifies before every call |
 | `scripts/train_student.py` | `load_dataset`, `normalize`, `Student`, `train`, `save_checkpoint`; `TRAINING_METHODS` registry |
 | `scripts/evaluate.py` | `rollout` (closed-loop policy), `wilson`, `summarise` |
-| `scripts/predicates.py` | Candidate success-predicate skeleton and `PREDICATES` registry (user fills logic/thresholds); tests in `scripts/test_predicates.py` |
+| `scripts/predicates.py` | Success-predicate implementations and `PREDICATES` registry (`contact` user-authored; other four agent-drafted pending user review); tests in `scripts/test_predicates.py` |
 | `scripts/test_flywheel.py` | Self-contained tests on a toy pendulum task |
 | `references/dataset-format.md` | Episode/manifest schema |
-| `references/predicates.md` | Candidate predicates, available state fields, and edge-case questions for the user |
+| `references/predicates.md` | Predicate contracts, available state fields, and review notes |
 | `references/examples/airbot_can/` | One worked example task (optional), seeds, and frozen user-authored judge |
 
 ## Typical pipeline
