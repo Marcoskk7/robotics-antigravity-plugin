@@ -55,6 +55,10 @@ outcome (`success` / `failure` / `reward` / `done` / `label`).
 `npz_sha256` and `model_sha256` are checked by `dataset.read_episode` and
 `collect.replay_dataset_episode` before any data is trusted.
 
+To convert a folder to the official LeRobot `v3.0` dataset format
+(`observation.state` + `action` features, with a per-episode provenance
+manifest), see [lerobot-format.md](lerobot-format.md).
+
 ## `manifest.json`
 
 - `schema` — `foundry.dataset.v1`
