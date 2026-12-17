@@ -1,9 +1,9 @@
 """运行：.venv/bin/python -m pytest -q -s test_judge.py。
 
-真实示范只输出标签与分布，不预设专家示范必须成功。
+合成 fixture 只输出标签与分布，不预设必须成功。
 """
 
-import json
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +13,7 @@ from judge import RELEASE_FORCE_N, judge
 
 
 ROOT = Path(__file__).resolve().parent
+FROZEN_JUDGE_SHA256 = "d98194f40fd97a6bdc85d1fd7760b85379466ae622e3411f8b032f9dc5115917"
 REQUIRED_ARRAYS = ("time_s", "can_pose", "can_velocity", "contact_offsets", "contact_pairs",
                    "contact_distances_m", "contact_forces")
 
@@ -338,22 +339,65 @@ def test_invalid_input_is_explicit(name):
         judge(arrays, scene)
 
 
+SYNTHETIC_COUNT = 200
+
+
+def synthetic_episode(seed):
+    """按 seed 确定性生成合成轨迹：seed % 10 轮换成功与九类失败构造。"""
+    rng = np.random.default_rng(seed)
+    kind = seed % 10
+    base = dict(yaw=rng.uniform(-np.pi, np.pi), tilt_deg=rng.uniform(0.0, 6.0),
+                lift=rng.uniform(0.025, 0.09), rest_bottom=rng.uniform(-0.002, 0.002))
+    if kind == 0:  # 成功构造：目标内、竖直、落稳
+        arrays, scene = episode(x=rng.uniform(-0.02, 0.02), **base)
+    elif kind == 1:  # lifted 失败：只推动，从未离桌
+        arrays, scene = episode(x=rng.uniform(-0.02, 0.02), **{**base, "lift": 0.0})
+    elif kind == 2:  # inside_target 失败：落在目标圆外
+        sign = rng.choice([-1.0, 1.0])
+        arrays, scene = episode(x=sign * rng.uniform(0.08, 0.12), **base)
+    elif kind == 3:  # upright 失败：超过倾角阈值或侧倒/倒立
+        tilt = (rng.uniform(12.0, 35.0) if rng.random() < 0.5
+                else rng.choice([90.0, 180.0]))
+        arrays, scene = episode(**{**base, "tilt_deg": tilt})
+    elif kind == 4:  # released 失败：末窗仍夹持
+        arrays, scene = episode(**base)
+        pair = rng.choice([[11, 30], [30, 12], [12, 31]])
+        add_contacts(arrays, np.flatnonzero(arrays["time_s"] >= 1.4), pair,
+                     distance=-0.001, normal_force=rng.uniform(0.05, 0.30))
+    elif kind == 5:  # linear_still 失败：末窗仍在滑动
+        arrays, scene = episode(**base)
+        tail = arrays["time_s"] >= 1.4
+        arrays["can_velocity"][tail, int(rng.integers(3, 5))] = (
+            rng.choice([-1.0, 1.0]) * rng.uniform(0.02, 0.10))
+    elif kind == 6:  # angular_still 失败：末窗仍在转动
+        arrays, scene = episode(**base)
+        tail = arrays["time_s"] >= 1.4
+        arrays["can_velocity"][tail, int(rng.integers(0, 3))] = (
+            rng.choice([-1.0, 1.0]) * rng.uniform(0.10, 0.50))
+    elif kind == 7:  # on_table 失败：悬空或陷入桌面
+        rest_bottom = rng.choice([-1.0, 1.0]) * rng.uniform(0.01, 0.03)
+        arrays, scene = episode(**{**base, "rest_bottom": rest_bottom})
+    elif kind == 8:  # initial_on_table 失败：首帧已在空中
+        arrays, scene = episode(**base)
+        arrays["can_pose"][0, 2] += rng.uniform(0.02, 0.08)
+    else:  # observed_window 失败：短记录或采样空洞
+        arrays, scene = episode(**base)
+        if rng.random() < 0.5:
+            short = 20
+            for key in ("time_s", "can_pose", "can_velocity"):
+                arrays[key] = arrays[key][:short]
+            arrays["contact_offsets"] = arrays["contact_offsets"][:short + 1]
+        else:
+            arrays["time_s"][10:] += rng.uniform(0.06, 0.20)
+    return arrays, scene
+
+
 def evaluate_clean():
-    """只按 manifest 装配本数据模型的归属集合，判定器不含机器人名字。"""
-    manifest = json.loads((ROOT / "data/clean/manifest.json").read_text())
-    names = manifest["geometry_names"]
-    can_ids = {i for i, name in enumerate(names) if name.startswith("asset/can_")}
-    static_ids = {i for i, name in enumerate(names) if name in ("table", "target_zone")}
-    assert len(can_ids) == 2 and len(static_ids) == 2
-    robot_ids = set(range(len(names))) - can_ids - static_ids  # 包括躯干和两臂。
+    """确定性生成 200 条合成 fixture 并运行判定器，不依赖外部数据。"""
     results = []
-    for entry in manifest["episodes"]:
-        scene = dict(entry["scene"], can_radius_m=0.02995, can_height_m=0.122,
-                     robot_geom_ids=robot_ids, can_geom_ids=can_ids)
-        with np.load(ROOT / "data/clean" / entry["npz"], allow_pickle=False) as raw:
-            np.testing.assert_array_equal(raw["target_xy_m"], scene["target_xy_m"])
-            arrays = {k: raw[k] for k in REQUIRED_ARRAYS}
-        results.append((entry["seed"], judge(arrays, scene)))
+    for seed in range(SYNTHETIC_COUNT):
+        arrays, scene = synthetic_episode(seed)
+        results.append((seed, judge(arrays, scene)))
     return results
 
 
@@ -377,8 +421,24 @@ def format_clean_results(results):
 
 def test_clean_demonstrations():
     results = evaluate_clean()
-    assert len(results) == 200
+    assert len(results) == SYNTHETIC_COUNT == 200
+    seeds = [seed for seed, _ in results]
+    assert len(set(seeds)) == len(seeds)
+    verdicts = [verdict for _, verdict in results]
     assert all(isinstance(v.success, bool) and
-               np.isfinite(list(v.values.values())).all() for _, v in results)
+               np.isfinite(list(v.values.values())).all() for v in verdicts)
+    for condition in verdicts[0].conditions:
+        assert any(v.conditions[condition] for v in verdicts), condition
+        assert any(not v.conditions[condition] for v in verdicts), condition
+    repeated = evaluate_clean()
+    assert [(s, v.success, v.conditions, v.values) for s, v in repeated] == \
+        [(s, v.success, v.conditions, v.values) for s, v in results]
     print("\n" + format_clean_results(results))
-    # 有意不要求 success == True：评估专家示范本身就是本测试的一部分。
+    # 有意不要求 success == True：fixture 混合成功与失败构造。
+
+
+def test_frozen_judge_hash():
+    digest, name = (ROOT / "FROZEN.sha256").read_text().split()
+    assert name == "judge.py"
+    actual = hashlib.sha256((ROOT / "judge.py").read_bytes()).hexdigest()
+    assert actual == digest == FROZEN_JUDGE_SHA256
