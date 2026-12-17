@@ -7,7 +7,7 @@ description: >-
   IK). Use when simulating or composing tasks for xArm6 + UFACTORY gripper.
   Don't use for hardware bring-up or other robots.
 metadata:
-  publisher: foundry
+  publisher: marcos
 ---
 
 # xArm6 + UFACTORY xArm Gripper (`xarm6-ufactory`)

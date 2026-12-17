@@ -9,7 +9,7 @@ description: >-
   student policy, or running degradation comparisons. Don't use for writing a
   task judge or a task's scene/expert hooks.
 metadata:
-  publisher: foundry
+  publisher: marcos
 ---
 
 # Data Flywheel: collect → degrade → train → evaluate
@@ -46,9 +46,11 @@ task needs Robosuite / SimReady assets.
 | `scripts/frozen_judge.py` | Verify `FROZEN.sha256` and load the user-authored judge; re-verifies before every call |
 | `scripts/train_student.py` | `load_dataset`, `normalize`, `Student`, `train`, `save_checkpoint`; `TRAINING_METHODS` registry |
 | `scripts/evaluate.py` | `rollout` (closed-loop policy), `wilson`, `summarise` |
+| `scripts/lerobot_export.py` | Export a `foundry.dataset.v1` folder to local LeRobot `v3.0` format (`observation.state`, `action`) with provenance (`scripts/test_lerobot_export.py`) |
 | `scripts/predicates.py` | Success-predicate implementations and `PREDICATES` registry (`contact` user-authored; other four agent-drafted pending user review); tests in `scripts/test_predicates.py` |
 | `scripts/test_flywheel.py` | Self-contained tests on a toy pendulum task |
 | `references/dataset-format.md` | Episode/manifest schema |
+| `references/lerobot-format.md` | foundry ↔ LeRobot feature mapping, provenance schema, loader/replay, limitations |
 | `references/predicates.md` | Predicate contracts, available state fields, and review notes |
 | `references/examples/airbot_can/` | One worked example task (optional), seeds, and frozen user-authored judge |
 

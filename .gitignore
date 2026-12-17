@@ -39,3 +39,9 @@ ENV/
 
 # IDE / PyCharm project config
 .idea/
+
+# Generated data-flywheel example outputs
+plugins/foundry/skills/data-flywheel/references/examples/airbot_can/generated/
+
+# Generated door example outputs
+plugins/foundry/skills/data-flywheel/references/examples/airbot_door/generated/
