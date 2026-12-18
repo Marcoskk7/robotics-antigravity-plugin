@@ -328,6 +328,10 @@ def build_dataset_info(
     }
 
 
+def _arena_xml() -> Path:
+    return common.load_door_task_module().resolve_arena_xml()
+
+
 def build_provenance(
     *,
     judge_dir: Path,
@@ -349,6 +353,8 @@ def build_provenance(
         "held_out_seeds_sha256": held_out_seeds_sha,
         "door_xml": str(resolved_asset_xml),
         "door_xml_sha256": sha256(resolved_asset_xml),
+        "arena_xml": str(_arena_xml()),
+        "arena_xml_sha256": sha256(_arena_xml()),
         "robosuite_revision": common.ROBOSUITE_REVISION,
         "dataset_manifest_sha256": {
             "clean": dataset_info["clean"]["manifest_sha256"],

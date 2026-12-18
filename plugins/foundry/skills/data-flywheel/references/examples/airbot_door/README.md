@@ -5,9 +5,15 @@ an articulated task. It is an example (not a skill): the generic pipeline
 modules in `data-flywheel/scripts/` stay robot- and task-agnostic.
 
 - `task.py` — `make_task(asset_xml)` builds the `Task` hooks:
-  - scene: AIRBOT Play + G2, table, Robosuite `objects/door.xml` on a mocap
-    anchor. The door asset is fetched from the pinned Robosuite revision
-    (`5ce6643f3092639d08f7b0f90ed1c6a84f50552c`) into the `asset-intake` cache.
+  - scene: AIRBOT Play + G2, Robosuite `arenas/table_arena.xml` (ceramic
+    table, tiled floor, plaster walls, skybox and light; attached under the
+    `arena/` prefix and shifted so the table top is at `z = 0` and spans
+    `x ∈ [-0.04, 0.76] m`), and Robosuite `objects/door.xml` on a mocap
+    anchor. Both assets are fetched from the pinned Robosuite revision
+    (`5ce6643f3092639d08f7b0f90ed1c6a84f50552c`) into the `asset-intake`
+    cache; no scene geometry is hand-written. The model's `statistic`
+    (center `(0.42, 0, 0.22)`, extent `0.75`) frames the default free camera
+    on the robot and door.
   - door kinematics: `asset/hinge` is a vertical `z` hinge with damping 1 and
     frictionloss 1; Robosuite's `door.xml` omits `<compiler angle="radian"/>`,
     so `task.py` sets the joint range so the compiled range is `0..0.4 rad`
@@ -116,7 +122,8 @@ The single command performs:
 Outputs under `--output-dir` (default `generated/`):
 
 - `results.json` — provenance (judge hashes, model hash, seed hashes, source
-  hashes, versions, timings, platform, door XML hash/revision, dataset hashes),
+  hashes, versions, timings, platform, door/arena XML hashes and Robosuite
+  revision, dataset hashes),
   four-group Wilson table data and `all_degraded_gap_at_least_20pp`.
 - `wilson_table.md` — four-group table with Wilson 95% CIs, gap threshold
   flags, failed-condition counts and failure combinations.

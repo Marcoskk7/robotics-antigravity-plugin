@@ -33,8 +33,14 @@ from robosuite_assets import ROBOSUITE_REVISION, fetch_robosuite_asset  # noqa: 
 from task import ExpertStep, Task  # noqa: E402
 
 TABLE_Z = 0.0
-TABLE_POS = (0.375, 0.0, TABLE_Z - 0.02)
-TABLE_SIZE = (0.375, 0.45, 0.02)
+ARENA_RELATIVE_PATH = "arenas/table_arena.xml"
+# table_arena's table top sits at z=0.8 around the origin; shift the whole arena
+# so the top is at TABLE_Z and the 0.8 m table spans x in [-0.04, 0.76].
+ARENA_OFFSET = (0.36, 0.0, TABLE_Z - 0.8)
+# Frame the default free camera (and MuJoCo Studio's initial view) on the
+# robot + door workspace instead of the whole arena room.
+VIEW_CENTER = (0.42, 0.0, 0.22)
+VIEW_EXTENT = 0.75
 DOOR_ANCHOR_Z = 0.30
 DOOR_Z_RANGE = (0.29, 0.33)
 DOOR_X_RANGE = (0.63, 0.69)
@@ -134,32 +140,32 @@ def _door_spec(asset_xml: Path) -> mujoco.MjSpec:
     return spec
 
 
+def resolve_arena_xml() -> Path:
+    path = fetch_robosuite_asset(ARENA_RELATIVE_PATH)
+    if not path.is_file():
+        raise RuntimeError(f"arena asset fetch did not produce a file: {path}")
+    return path
+
+
 def _build_model(asset_xml: Path) -> tuple[Any, Robot, dict[str, Any], str]:
     spec = robot_spec()
     spec.option.timestep = 0.002
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
-    spec.worldbody.add_geom(
-        name="table",
-        type=mujoco.mjtGeom.mjGEOM_BOX,
-        pos=list(TABLE_POS),
-        size=list(TABLE_SIZE),
-        rgba=[0.68, 0.64, 0.57, 1.0],
-        friction=[0.7, 0.005, 0.0001],
-    )
-    spec.worldbody.add_light(
-        name="door_light",
-        pos=[0.5, 0.0, 1.8],
-        dir=[0.0, 0.0, -1.0],
-        diffuse=[0.8, 0.8, 0.8],
-    )
+    spec.stat.center = list(VIEW_CENTER)
+    spec.stat.extent = VIEW_EXTENT
+    arena_xml = resolve_arena_xml()
+    arena_frame = spec.worldbody.add_frame(pos=list(ARENA_OFFSET))
+    spec.attach(mujoco.MjSpec.from_file(str(arena_xml)), prefix="arena/", frame=arena_frame)
     anchor = spec.worldbody.add_body(name="door_anchor", mocap=True)
     spec.attach(_door_spec(asset_xml), prefix="asset/", frame=anchor.add_frame())
     model = spec.compile()
     _validate_scene_model(model)
     properties = {
         "door_xml": str(asset_xml),
+        "arena_xml": str(arena_xml),
         "robosuite_revision": ROBOSUITE_REVISION,
         "door_relative_path": DOOR_RELATIVE_PATH,
+        "arena_relative_path": ARENA_RELATIVE_PATH,
         "hinge_range_rad": [0.0, HINGE_RANGE_RAD],
         "door_anchor_z_m": DOOR_ANCHOR_Z,
     }
@@ -175,7 +181,10 @@ def _validate_scene_model(model: Any) -> None:
         )
     if model.body_mocapid[model.body("door_anchor").id] < 0:
         raise ValueError("door_anchor must be a mocap body")
-    for name in ("table", "asset/handle", "asset/panel", "asset/handle_base"):
+    for name in (
+        "arena/table_collision", "arena/floor",
+        "asset/handle", "asset/panel", "asset/handle_base",
+    ):
         if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name) < 0:
             raise ValueError(f"scene model is missing geom {name!r}")
 
@@ -625,8 +634,8 @@ def _make_scorer(judge_dir: Path):
 
     def judge_scene(names: list[str], scene: dict[str, Any]):
         door = {i for i, name in enumerate(names) if name.startswith("asset/")}
-        static = {i for i, name in enumerate(names) if name == "table"}
-        if len(door) != 5 or len(static) != 1:
+        static = {i for i, name in enumerate(names) if name.startswith("arena/")}
+        if len(door) != 5 or "arena/table_collision" not in names:
             raise ValueError("model geom ownership does not match this scene")
         return dict(
             scene,
