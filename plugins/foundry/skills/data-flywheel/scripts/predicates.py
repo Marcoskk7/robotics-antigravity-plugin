@@ -1,6 +1,6 @@
 """成功判定谓词库（草稿，待用户逐项审核）。
 
-全部候选谓词均已实现：`contact` 由用户编写，其余四个为 agent 起草，
+全部候选谓词均已实现（共 10 个）：`contact` 由用户编写，其余九个为 agent 起草，
 仍需用户审核/改写后才可作为正式判定器依据。约定见 references/predicates.md。
 """
 
@@ -91,27 +91,72 @@ def _scene_xy(scene: Scene, names: tuple[str, ...], label: str) -> np.ndarray:
     return xy
 
 
-def _load_pose(episode_arrays: EpisodeArrays) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _load_time(episode_arrays: EpisodeArrays, *, min_samples: int = 2) -> np.ndarray:
     try:
         time_s = np.asarray(episode_arrays["time_s"], dtype=float)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("缺失字段或字段不能转换为所需类型") from exc
+    n = time_s.size
+    if n < min_samples or time_s.shape != (n,):
+        raise ValueError("时间形状错误或样本数不足")
+    if not np.isfinite(time_s).all():
+        raise ValueError("时间必须有限")
+    if not np.all(np.diff(time_s) > 0):
+        raise ValueError("时间须严格递增")
+    return time_s
+
+
+def _load_pose(
+    episode_arrays: EpisodeArrays, *, min_samples: int = 2
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    time_s = _load_time(episode_arrays, min_samples=min_samples)
+    try:
         pose = np.asarray(
             _first_present(episode_arrays, ("can_pose", "object_pose"), "can_pose/object_pose"),
             dtype=float,
         )
-    except (KeyError, TypeError, ValueError) as exc:
+    except (TypeError, ValueError) as exc:
         raise ValueError("缺失字段或字段不能转换为所需类型") from exc
     n = time_s.size
-    if n < 2 or time_s.shape != (n,) or pose.shape != (n, 7):
-        raise ValueError("数组形状错误；至少需要两个状态且位姿为 (N, 7)")
-    if not np.isfinite(time_s).all() or not np.isfinite(pose).all():
-        raise ValueError("时间与位姿必须有限")
-    if not np.all(np.diff(time_s) > 0):
-        raise ValueError("时间须严格递增")
+    if pose.shape != (n, 7):
+        raise ValueError("数组形状错误；位姿须为 (N, 7)")
+    if not np.isfinite(pose).all():
+        raise ValueError("位姿必须有限")
     quaternion = pose[:, 3:]
     norm = np.linalg.norm(quaternion, axis=1)
     if np.any(np.abs(norm - 1.0) > QUATERNION_NORM_TOL):
         raise ValueError("四元数必须接近单位 wxyz（范数误差不超过 1e-3）")
     return time_s, pose[:, :3], quaternion / norm[:, None]
+
+
+def _load_velocity(episode_arrays: EpisodeArrays, n: int) -> np.ndarray:
+    try:
+        velocity = np.asarray(
+            _first_present(
+                episode_arrays,
+                ("can_velocity", "object_velocity"),
+                "can_velocity/object_velocity",
+            ),
+            dtype=float,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("缺失速度字段或字段不能转换为所需类型") from exc
+    if velocity.shape != (n, 6):
+        raise ValueError("速度形状错误；须为 (N, 6)")
+    if not np.isfinite(velocity).all():
+        raise ValueError("速度必须有限")
+    return velocity
+
+
+def _cylinder_bottom(
+    center: np.ndarray,
+    quaternion: np.ndarray,
+    table_z: float,
+    radius: float,
+    height: float,
+) -> np.ndarray:
+    axis_z, sin_tilt = _cylinder_axes(quaternion)
+    return center[:, 2] - table_z - height / 2.0 * axis_z - radius * sin_tilt
 
 
 def _object_geometry(scene: Scene) -> tuple[float, float]:
@@ -136,6 +181,73 @@ def _sustained(time_s: np.ndarray, mask: np.ndarray, min_duration_s: float) -> b
     if not mask.any():
         return False
     return bool(_longest_run_duration(time_s, mask) >= min_duration_s - EPS)
+
+
+def slice_episode(
+    episode_arrays: EpisodeArrays,
+    start: int,
+    stop: int | None = None,
+    *,
+    fields: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """按时间索引窗口切片 episode 数组字典（不修改输入）。
+
+    自动切片 `time_s`、`can_pose`/`object_pose`、`can_velocity`/`object_velocity`；
+    `fields` 可指定其他按帧字段。若存在接触字段，则按 `contact_offsets` 同步切出
+    接触行并平移 offsets。其他字段原样浅拷贝；索引或接触字段非法抛 ValueError。
+    """
+    try:
+        time_s = np.asarray(episode_arrays["time_s"])
+    except (KeyError, TypeError) as exc:
+        raise ValueError("缺少 time_s 或类型错误") from exc
+    if time_s.ndim != 1:
+        raise ValueError("time_s 必须是一维数组")
+    n = time_s.size
+    if stop is None:
+        stop = n
+    if (
+        isinstance(start, (bool, np.bool_))
+        or isinstance(stop, (bool, np.bool_))
+        or not isinstance(start, (int, np.integer))
+        or not isinstance(stop, (int, np.integer))
+        or not 0 <= start <= stop <= n
+    ):
+        raise ValueError("start/stop 必须是 [0, N] 内整数且 start <= stop")
+    sliced = dict(episode_arrays)
+    for name in ("time_s", "can_pose", "object_pose", "can_velocity", "object_velocity"):
+        if name in episode_arrays:
+            sliced[name] = episode_arrays[name][start:stop]
+    for name in fields:
+        if name not in episode_arrays:
+            raise ValueError(f"缺少按帧字段 {name}")
+        sliced[name] = episode_arrays[name][start:stop]
+    contact_keys = (
+        "contact_offsets", "contact_pairs", "contact_distances_m", "contact_forces"
+    )
+    present = [key for key in contact_keys if key in episode_arrays]
+    if present:
+        if len(present) != len(contact_keys):
+            raise ValueError("接触字段不完整")
+        offsets = np.asarray(episode_arrays["contact_offsets"])
+        pairs = episode_arrays["contact_pairs"]
+        if (
+            offsets.ndim != 1
+            or offsets.size != n + 1
+            or not np.issubdtype(offsets.dtype, np.integer)
+            or not np.issubdtype(np.asarray(pairs).dtype, np.integer)
+            or offsets[0] != 0
+            or offsets[-1] != len(pairs)
+            or np.any(offsets[1:] < offsets[:-1])
+        ):
+            raise ValueError("contact_offsets 或 contact_pairs 类型/索引无效")
+        first, last = int(offsets[start]), int(offsets[stop])
+        if first < 0 or last < first or last > len(pairs):
+            raise ValueError("contact_offsets 索引越界")
+        sliced["contact_offsets"] = offsets[start:stop + 1] - first
+        sliced["contact_pairs"] = pairs[first:last]
+        sliced["contact_distances_m"] = episode_arrays["contact_distances_m"][first:last]
+        sliced["contact_forces"] = episode_arrays["contact_forces"][first:last]
+    return sliced
 
 
 def lifted(
@@ -171,8 +283,7 @@ def lifted(
     time_s, center, quaternion = _load_pose(episode_arrays)
     table_z = _scene_number(scene, ("table_z_m",), "table_z_m")
     radius, height = _object_geometry(scene)
-    axis_z, sin_tilt = _cylinder_axes(quaternion)
-    bottom = center[:, 2] - table_z - height / 2.0 * axis_z - radius * sin_tilt
+    bottom = _cylinder_bottom(center, quaternion, table_z, radius, height)
     return _sustained(time_s, bottom >= clearance - EPS, duration)
 
 
@@ -401,10 +512,180 @@ def contact(
     return bool(_longest_run_duration(time_s, frame_matches) >= min_duration - EPS)
 
 
+def observed_window(
+    episode_arrays: EpisodeArrays,
+    scene: Scene,
+    *,
+    min_duration_s: float,
+    max_sample_gap_s: float,
+) -> bool:
+    """给定轨迹是否被足够长且采样间隔不超标的时间窗口完整观测。
+
+    状态字段（不读取 `scene`）：
+    - `time_s` (N,)：严格递增、有限，至少 2 个样本。
+
+    边界约定：
+    - 总时长 `time_s[-1] - time_s[0] >= min_duration_s - EPS`。
+    - 最大相邻采样间隔 `max(diff(time_s)) <= max_sample_gap_s + EPS`。
+    - `min_duration_s` 不能为负，`max_sample_gap_s` 必须为正；缺字段、形状/时间
+      非法或非有限值抛 `ValueError`；不修改输入。
+    """
+    duration = _parse_min_duration(min_duration_s)
+    max_gap = _finite_float(max_sample_gap_s, "max_sample_gap_s")
+    if max_gap <= 0:
+        raise ValueError("max_sample_gap_s 必须为正数")
+    time_s = _load_time(episode_arrays)
+    return bool(
+        time_s[-1] - time_s[0] >= duration - EPS
+        and np.max(np.diff(time_s)) <= max_gap + EPS
+    )
+
+
+def upright(
+    episode_arrays: EpisodeArrays,
+    scene: Scene,
+    *,
+    max_tilt_deg: float,
+) -> bool:
+    """物体在传入轨迹段的所有样本中是否保持直立（倾角不超过阈值）。
+
+    状态字段（不读取 `scene`）：
+    - `time_s` (N,)：严格递增、有限，至少 1 个样本。
+    - `can_pose` (N, 7)（缺失时读 `object_pose`）：世界系 xyz + 单位四元数 wxyz。
+
+    边界约定：
+    - 倾角由物体局部 +z 轴的世界 z 分量 `axis_z` 计算：
+      `tilt_deg = degrees(arccos(axis_z))`；倒立为 180°。
+    - 所有样本均满足 `tilt_deg <= max_tilt_deg + EPS` 才返回 `True`；只看传入
+      数组窗口，不限制末尾；`max_tilt_deg` 不能为负。
+    - 缺字段、形状/四元数/阈值非法或非有限值抛 `ValueError`；不修改输入。
+    """
+    limit = _finite_float(max_tilt_deg, "max_tilt_deg")
+    if limit < 0:
+        raise ValueError("max_tilt_deg 不能为负")
+    _time_s, _center, quaternion = _load_pose(episode_arrays, min_samples=1)
+    axis_z = np.clip(
+        1.0 - 2.0 * (quaternion[:, 1] ** 2 + quaternion[:, 2] ** 2), -1.0, 1.0
+    )
+    tilt_deg = np.degrees(np.arccos(axis_z))
+    return bool(np.all(tilt_deg <= limit + EPS))
+
+
+def on_table(
+    episode_arrays: EpisodeArrays,
+    scene: Scene,
+    *,
+    tolerance_m: float,
+    clearance_m: float = 0.0,
+) -> bool:
+    """物体按倾斜圆柱近似的最低点是否在传入轨迹段始终贴近支撑面。
+
+    状态字段：
+    - `time_s` (N,)：严格递增、有限，至少 1 个样本。
+    - `can_pose` (N, 7)（缺失时读 `object_pose`）：世界系 xyz + 单位四元数 wxyz；
+      假设原点位于圆柱几何中心。
+    - `scene`：`table_z_m`，物体尺寸 `can_radius_m`/`object_radius_m` 与
+      `can_height_m`/`object_height_m`（正数）。
+
+    边界约定：
+    - 最低点相对桌面的高度与 `lifted` 相同：
+      `bottom = z - table_z_m - (height/2) * |axis_z| - radius * sin(tilt)`。
+    - 所有样本均满足 `abs(bottom - clearance_m) <= tolerance_m + EPS` 才返回
+      `True`；只看传入数组窗口，不限制末尾；`tolerance_m` 与 `clearance_m`
+      不能为负。
+    - 缺字段、形状/四元数/尺寸/阈值非法或非有限值抛 `ValueError`；不修改输入。
+    """
+    tolerance = _finite_float(tolerance_m, "tolerance_m")
+    if tolerance < 0:
+        raise ValueError("tolerance_m 不能为负")
+    nominal = _finite_float(clearance_m, "clearance_m")
+    if nominal < 0:
+        raise ValueError("clearance_m 不能为负")
+    _time_s, center, quaternion = _load_pose(episode_arrays, min_samples=1)
+    table_z = _scene_number(scene, ("table_z_m",), "table_z_m")
+    radius, height = _object_geometry(scene)
+    bottom = _cylinder_bottom(center, quaternion, table_z, radius, height)
+    return bool(np.all(np.abs(bottom - nominal) <= tolerance + EPS))
+
+
+def linear_still(
+    episode_arrays: EpisodeArrays,
+    scene: Scene,
+    *,
+    max_speed_m_s: float,
+) -> bool:
+    """物体在传入轨迹段的所有样本中是否保持线速度静止。
+
+    状态字段（不读取 `scene`）：
+    - `time_s` (N,)：严格递增、有限，至少 2 个样本。
+    - `can_pose` (N, 7)（缺失时读 `object_pose`）：世界系 xyz + 单位四元数 wxyz。
+    - `can_velocity` (N, 6)（缺失时读 `object_velocity`）：角速度在前、世界系
+      线速度在后；与位姿中心差分独立校验。
+
+    边界约定：
+    - 线速度阈值同时约束速度字段 `norm(velocity[:, 3:])` 与位姿中心差分速度
+      `norm(diff(center), axis=1) / diff(time_s)`。
+    - 所有样本/相邻步均满足 `<= max_speed_m_s + EPS` 才返回 `True`；只看传入
+      数组窗口，不限制末尾；`max_speed_m_s` 不能为负。
+    - 缺字段、形状/时间/四元数/阈值非法或非有限值抛 `ValueError`；不修改输入。
+    """
+    limit = _finite_float(max_speed_m_s, "max_speed_m_s")
+    if limit < 0:
+        raise ValueError("max_speed_m_s 不能为负")
+    time_s, center, _quaternion = _load_pose(episode_arrays)
+    velocity = _load_velocity(episode_arrays, time_s.size)
+    center_speed = np.linalg.norm(np.diff(center, axis=0), axis=1) / np.diff(time_s)
+    max_speed = max(
+        float(np.max(np.linalg.norm(velocity[:, 3:], axis=1))),
+        float(np.max(center_speed)),
+    )
+    return bool(max_speed <= limit + EPS)
+
+
+def angular_still(
+    episode_arrays: EpisodeArrays,
+    scene: Scene,
+    *,
+    max_speed_rad_s: float,
+) -> bool:
+    """物体在传入轨迹段的所有样本中是否保持角速度静止。
+
+    状态字段（不读取 `scene`）：
+    - `time_s` (N,)：严格递增、有限，至少 2 个样本。
+    - `can_pose` (N, 7)（缺失时读 `object_pose`）：世界系 xyz + 单位四元数 wxyz。
+    - `can_velocity` (N, 6)（缺失时读 `object_velocity`）：角速度在前、世界系
+      线速度在后；与四元数差分独立校验。
+
+    边界约定：
+    - 角速度阈值同时约束速度字段 `norm(velocity[:, :3])` 与相邻姿态差分角速度
+      `2 * arccos(clip(abs(dot(q[i], q[i+1])), 0, 1)) / dt`；`q` 与 `-q` 等价。
+    - 所有样本/相邻步均满足 `<= max_speed_rad_s + EPS` 才返回 `True`；只看传入
+      数组窗口，不限制末尾；`max_speed_rad_s` 不能为负。
+    - 缺字段、形状/时间/四元数/阈值非法或非有限值抛 `ValueError`；不修改输入。
+    """
+    limit = _finite_float(max_speed_rad_s, "max_speed_rad_s")
+    if limit < 0:
+        raise ValueError("max_speed_rad_s 不能为负")
+    time_s, _center, quaternion = _load_pose(episode_arrays)
+    velocity = _load_velocity(episode_arrays, time_s.size)
+    dots = np.clip(np.abs(np.sum(quaternion[:-1] * quaternion[1:], axis=1)), 0.0, 1.0)
+    rotation_speed = 2.0 * np.arccos(dots) / np.diff(time_s)
+    max_speed = max(
+        float(np.max(np.linalg.norm(velocity[:, :3], axis=1))),
+        float(np.max(rotation_speed)),
+    )
+    return bool(max_speed <= limit + EPS)
+
+
 PREDICATES: dict[str, Predicate] = {
     "lifted": lifted,
     "in_region": in_region,
     "inside": inside,
     "grasped": grasped,
     "contact": contact,
+    "observed_window": observed_window,
+    "upright": upright,
+    "on_table": on_table,
+    "linear_still": linear_still,
+    "angular_still": angular_still,
 }

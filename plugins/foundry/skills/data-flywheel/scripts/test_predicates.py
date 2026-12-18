@@ -1,4 +1,4 @@
-"""谓词库测试：5 个谓词的行为、边界、非法输入与不可变性。"""
+"""谓词库基础测试：10 个谓词的行为、边界、非法输入与不可变性。"""
 
 from __future__ import annotations
 
@@ -14,7 +14,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from predicates import PREDICATES
 
-CANDIDATE_NAMES = {"lifted", "in_region", "inside", "grasped", "contact"}
+CANDIDATE_NAMES = {
+    "lifted", "in_region", "inside", "grasped", "contact",
+    "observed_window", "upright", "on_table", "linear_still", "angular_still",
+}
 POSE_CASES = [
     "missing_pose",
     "missing_time",
@@ -623,6 +626,7 @@ def test_grasped_rejects_bad_contacts_and_thresholds():
 
 def _combined_arrays():
     arrays = make_pose_arrays([[0.0, 0.0, 0.06], [0.0, 0.0, 0.06]])
+    arrays["can_velocity"] = np.zeros((2, 6))
     contact_arrays = make_arrays(
         [[], [((1, 5), -0.001, 0.05)]], time_s=arrays["time_s"].copy()
     )
@@ -644,9 +648,19 @@ def test_predicates_do_not_mutate_inputs(name):
         PREDICATES[name](arrays, scene)
     elif name == "grasped":
         PREDICATES[name](arrays, scene, contact_distance_m=0.0, normal_force_n=0.02)
-    else:
+    elif name == "contact":
         PREDICATES[name](arrays, scene, geom_ids_a=(1,), geom_ids_b=(5,),
                          contact_distance_m=0.0, normal_force_n=0.02)
+    elif name == "observed_window":
+        PREDICATES[name](arrays, scene, min_duration_s=0.05, max_sample_gap_s=0.2)
+    elif name == "upright":
+        PREDICATES[name](arrays, scene, max_tilt_deg=10.0)
+    elif name == "on_table":
+        PREDICATES[name](arrays, scene, tolerance_m=0.02)
+    elif name == "linear_still":
+        PREDICATES[name](arrays, scene, max_speed_m_s=0.01)
+    else:
+        PREDICATES[name](arrays, scene, max_speed_rad_s=0.05)
     assert set(arrays) == set(arrays_before)
     for key, expected in arrays_before.items():
         np.testing.assert_array_equal(arrays[key], expected)
