@@ -195,7 +195,8 @@ def _extract_uv_mesh(mesh_prim):
     xform = np.array(
         UsdGeom.Xformable(mesh_prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
     )
-    points_world = points @ xform[:3, :3].T + xform[:3, 3]
+    # Gf matrices are row-vector: p_world = p @ M[:3, :3] + M[3, :3].
+    points_world = points @ xform[:3, :3] + xform[3, :3]
 
     used_vertices, used_uvs, faces_v, faces_uv = [], [], [], []
     vmap, uvmap = {}, {}
@@ -362,7 +363,7 @@ def convert_simready_to_mjcf(
             break
         parent = parent.GetParent()
     mass_prim = next(
-        (p for p in (body_prim, mesh_prim) if UsdPhysics.MassAPI(p).GetMassAttr().Get() is not None),
+        (p for p in (body_prim, mesh_prim) if UsdPhysics.MassAPI(p).GetMassAttr().HasAuthoredValue()),
         None,
     )
     if mass_prim is None:
@@ -375,6 +376,11 @@ def convert_simready_to_mjcf(
     inertia = np.asarray(mass_api.GetDiagonalInertiaAttr().Get(), dtype=float) * kg * scale**2
     axes = mass_api.GetPrincipalAxesAttr().Get()
     quat = [float(axes.GetReal()), *map(float, axes.GetImaginary())]
+    # <inertial diaginertia> assumes principal axes aligned with the body frame.
+    if not np.allclose(np.abs(quat), [1, 0, 0, 0], atol=1e-6) or not np.allclose(
+        body_matrix[:3, :3], np.eye(3), atol=1e-6
+    ):
+        raise ValueError(f"rotated principal axes on {mass_prim.GetPath()} are not supported")
     radius = float(np.linalg.norm(verts - com, axis=1).max())
 
     friction_static = friction_dynamic = restitution = density_usd = None

@@ -48,6 +48,8 @@ def make_package(
     body_mass: float | None = None,
     mesh_mass: float | None = None,
     extra_mesh: bool = False,
+    body_mass_api_unauthored: bool = False,
+    body_translate: tuple[float, float, float] | None = None,
 ) -> Path:
     root = tmp_path / "pkg"
     usd_dir = root / "simready_usd"
@@ -59,6 +61,10 @@ def make_package(
     stage.SetDefaultPrim(UsdGeom.Xform.Define(stage, "/RootNode").GetPrim())
     body = UsdGeom.Xform.Define(stage, "/RootNode/Geometry/obj_00").GetPrim()
     UsdPhysics.RigidBodyAPI.Apply(body)
+    if body_translate is not None:
+        UsdGeom.Xformable(body).AddTranslateOp().Set(Gf.Vec3d(*body_translate))
+    if body_mass_api_unauthored:
+        UsdPhysics.MassAPI.Apply(body)
     mesh = _add_mesh(stage, "/RootNode/Geometry/obj_00/mesh_00")
     if body_mass is not None:
         _set_mass(body, body_mass)
@@ -107,6 +113,27 @@ def test_body_mass_wins_over_mesh_mass(tmp_path):
 def test_no_mass_anywhere_raises(tmp_path):
     with pytest.raises(ValueError, match="no authored physics:mass"):
         convert_simready_to_mjcf(make_package(tmp_path), tmp_path / "out", body_name="obj")
+
+
+def test_unauthored_body_mass_api_falls_back_to_mesh(tmp_path):
+    # MassAPI applied without physics:mass resolves to the schema fallback 0.0.
+    package = make_package(tmp_path, mesh_mass=0.16, body_mass_api_unauthored=True)
+    report = convert_simready_to_mjcf(package, tmp_path / "out", body_name="obj")
+    assert report["physics_mass"] == pytest.approx(0.16)
+
+
+def test_unauthored_mass_everywhere_raises(tmp_path):
+    with pytest.raises(ValueError, match="no authored physics:mass"):
+        convert_simready_to_mjcf(
+            make_package(tmp_path, body_mass_api_unauthored=True), tmp_path / "out", body_name="obj"
+        )
+
+
+def test_translated_body_keeps_com_on_geometry(tmp_path):
+    # Mesh-level CoM (0, 0, 0.05) is the cube center; after centering it must be ~0.
+    package = make_package(tmp_path, mesh_mass=0.16, body_translate=(0.3, -0.2, 0.7))
+    report = convert_simready_to_mjcf(package, tmp_path / "out", body_name="obj")
+    np.testing.assert_allclose(report["physics_com"], [0, 0, 0], atol=1e-6)
 
 
 def test_multiple_meshes_raise(tmp_path):
