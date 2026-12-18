@@ -46,6 +46,7 @@ task needs Robosuite / SimReady assets.
 | `scripts/frozen_judge.py` | Verify `FROZEN.sha256` and load the user-authored judge; re-verifies before every call |
 | `scripts/train_student.py` | `load_dataset`, `normalize`, `Student`, `train`, `save_checkpoint`; `TRAINING_METHODS` registry |
 | `scripts/evaluate.py` | `rollout` (closed-loop policy), `wilson`, `summarise` |
+| `scripts/batch_report.py` | One-page batch report: MuJoCo offscreen keyframe mosaic from replayed trajectories, four headline numbers with Wilson 95% CIs, failure taxonomy with example keyframes (`scripts/test_batch_report.py`; Pillow; headless Linux needs `MUJOCO_GL=egl`) |
 | `scripts/lerobot_export.py` | Export a `foundry.dataset.v1` folder to local LeRobot `v3.0` format (`observation.state`, `action`) with provenance (`scripts/test_lerobot_export.py`) |
 | `scripts/predicates.py` | Success-predicate implementations and `PREDICATES` registry (`contact` user-authored; other four agent-drafted pending user review); tests in `scripts/test_predicates.py` |
 | `scripts/test_flywheel.py` | Self-contained tests on a toy pendulum task |
