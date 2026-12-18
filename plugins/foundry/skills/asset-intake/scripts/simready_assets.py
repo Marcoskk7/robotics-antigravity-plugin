@@ -147,10 +147,17 @@ def _open_stage(path: Path):
 def _find_mesh(stage):
     from pxr import Usd, UsdGeom
 
-    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
-        if prim.IsA(UsdGeom.Mesh) and prim.IsActive():
-            return prim
-    raise RuntimeError("no active UsdGeom.Mesh found")
+    meshes = [
+        prim
+        for prim in stage.Traverse(Usd.TraverseInstanceProxies())
+        if prim.IsA(UsdGeom.Mesh) and prim.IsActive()
+    ]
+    if not meshes:
+        raise RuntimeError("no active UsdGeom.Mesh found")
+    if len(meshes) > 1:
+        paths = ", ".join(str(prim.GetPath()) for prim in meshes)
+        raise RuntimeError(f"multi-mesh assets are not supported ({len(meshes)} meshes: {paths})")
+    return meshes[0]
 
 
 def _resolve_asset_path(stage, prim, shader_input, search_root: Path) -> Path:
@@ -272,7 +279,11 @@ def convert_simready_to_mjcf(
     from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
     usd_root, out_dir = Path(usd_root), Path(out_dir)
-    roots = json.loads((usd_root / ".metadata/com.nvidia.simready.root_usds.json").read_text())
+    roots_rel = Path(".metadata/com.nvidia.simready.root_usds.json")
+    # Accept the package root or its ``simready_usd`` subdirectory.
+    if not (usd_root / roots_rel).exists() and (usd_root.parent / roots_rel).exists():
+        usd_root = usd_root.parent
+    roots = json.loads((usd_root / roots_rel).read_text())
     stage = _open_stage(usd_root / roots["entries"][0])
     root = stage.GetDefaultPrim()
     model_name = model_name or body_name or asset or usd_root.name
@@ -341,7 +352,8 @@ def convert_simready_to_mjcf(
             arr = np.clip(orm[..., channel] * 255.0, 0, 255).astype(np.uint8)
             Image.fromarray(np.repeat(arr[..., None], 3, axis=2)).save(tex_dir / f"{body_name}_{role}.png")
 
-    # Physics metadata (body-level PhysicsMassAPI)
+    # Physics metadata: body-level PhysicsMassAPI, else the mesh-level one
+    # (many SimReady packages author mass only on the mesh prim).
     body_prim = mesh_prim
     parent = mesh_prim.GetParent()
     while parent and parent.IsValid():
@@ -349,9 +361,15 @@ def convert_simready_to_mjcf(
             body_prim = parent
             break
         parent = parent.GetParent()
-    mass_api = UsdPhysics.MassAPI(body_prim)
+    mass_prim = next(
+        (p for p in (body_prim, mesh_prim) if UsdPhysics.MassAPI(p).GetMassAttr().Get() is not None),
+        None,
+    )
+    if mass_prim is None:
+        raise ValueError(f"no authored physics:mass on {body_prim.GetPath()} or {mesh_prim.GetPath()}")
+    mass_api = UsdPhysics.MassAPI(mass_prim)
     mass = float(mass_api.GetMassAttr().Get()) * kg
-    body_matrix = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(body_prim))
+    body_matrix = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mass_prim))
     com_local = np.asarray(mass_api.GetCenterOfMassAttr().Get(), dtype=float)
     com = (com_local @ body_matrix[:3, :3] + body_matrix[3, :3]) * scale - center
     inertia = np.asarray(mass_api.GetDiagonalInertiaAttr().Get(), dtype=float) * kg * scale**2
@@ -443,6 +461,7 @@ def convert_simready_to_mjcf(
         "revision": revision,
         "rigid_body_prim": str(body_prim.GetPath()),
         "mesh_prim": str(mesh_prim.GetPath()),
+        "mass_source_prim": str(mass_prim.GetPath()),
         "mass_kg": mass,
         "inertia_kg_m2": inertia.tolist(),
         "com_m": com.tolist(),
