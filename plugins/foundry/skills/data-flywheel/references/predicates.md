@@ -1,8 +1,8 @@
 # 成功判定谓词：实现契约与审核要点
 
 用户硬规则：成功判定器（judge）与谓词逻辑由用户审核/定稿。`scripts/predicates.py`
-中 `contact` 由用户编写；`lifted`、`in_region`、`inside`、`grasped` 为 agent 起草，
-等待用户逐个审核/改写。正式数字与判定器只使用用户审核并冻结的版本。
+中 `contact` 由用户编写；其余九个谓词为 agent 起草，等待用户逐个审核/改写。正式
+数字与判定器只使用用户审核并冻结的版本。
 
 ## 谓词与参数
 
@@ -13,6 +13,11 @@
 | `inside` | 倾斜圆柱的水平投影整体位于目标圆内并保留边距 | `time_s`、`can_pose`/`object_pose`、`scene.target_xy_m`、目标半径、物体半径/高度；`boundary_margin_m=0.0`、`min_duration_s=0.0` |
 | `grasped` | 机器人与物体 geom 集合之间存在持续承载接触 | `time_s`、接触字段、`scene.robot_geom_ids`、`scene.object_geom_ids`/`can_geom_ids`；`contact_distance_m`、`normal_force_n`、`min_duration_s=0.0` |
 | `contact` | 两个显式 geom 集合之间存在持续有效接触（用户编写） | `time_s`、接触字段；`geom_ids_a`、`geom_ids_b`、`contact_distance_m`、`normal_force_n`、`min_duration_s=0.0` |
+| `observed_window` | 轨迹时间跨度足够长且相邻采样间隔不超标 | `time_s`；`min_duration_s`、`max_sample_gap_s` |
+| `upright` | 物体在给定轨迹段所有样本中保持直立（倾角不超过阈值） | `time_s`、`can_pose`/`object_pose`；`max_tilt_deg` |
+| `on_table` | 倾斜圆柱最低点在给定轨迹段所有样本中贴近支撑面 | `time_s`、位姿、`scene.table_z_m`、物体半径/高度；`tolerance_m`、`clearance_m=0.0` |
+| `linear_still` | 给定轨迹段所有样本中线速度与位姿中心差分速度不超过阈值 | `time_s`、位姿、`can_velocity`/`object_velocity`；`max_speed_m_s` |
+| `angular_still` | 给定轨迹段所有样本中角速度与四元数差分角速度不超过阈值 | `time_s`、位姿、`can_velocity`/`object_velocity`；`max_speed_rad_s` |
 
 ## 通用约定
 
@@ -25,10 +30,17 @@
 - 几何字段兼容 `can_*` 与 `object_*` 别名（优先 `can_*`）；
   `lifted`/`inside` 要求物体半径为 `can_radius_m`/`object_radius_m`，高度为
   `can_height_m`/`object_height_m`（均须为正数）。
-- 所有 `min_duration_s` 默认为 `0.0`，不能为负。连续满足时长取整段轨迹中
-  相邻样本索引连续满足段的最长首尾时间差；不外推采样间隔、不限制采样间隔、
-  不限末尾稳定窗口，整段轨迹任一处（含 `t=0`）满足即可。无满足帧返回
-  `False`。比较使用 `EPS = 1e-12`。
+- `lifted`、`in_region`、`inside`、`grasped`、`contact` 的 `min_duration_s` 默认
+  `0.0` 且不能为负；`observed_window` 的 `min_duration_s` 必填且不能为负。
+  前五个谓词的连续满足时长取整段轨迹中相邻样本索引连续满足段的最长首尾时间差；
+  不外推采样间隔、不限制采样间隔、不限末尾稳定窗口，整段轨迹任一处（含 `t=0`）
+  满足即可。无满足帧返回 `False`。比较使用 `EPS = 1e-12`。
+- `observed_window` 检查总时间跨度与全局最大相邻间隔；`upright`、`on_table`、
+  `linear_still`、`angular_still` 检查传入数组段内的**所有**样本/相邻步，不限末尾；
+  需要末窗时由调用方传入尾窗切片。
+- `slice_episode(episode_arrays, start, stop=None, *, fields=())` 按时间索引切出
+  `time_s`、位姿、速度、接触字段与 `fields` 指定的按帧字段，返回新字典且不修改
+  输入，供 judge 构造初态/前缀/末窗窗口。
 
 ## 各谓词契约
 
@@ -81,3 +93,38 @@
 - `min_duration_s` 默认 `0.0`、不能为负；持续时长取连续满足段的最长首尾时间差，
   满足 `>= min_duration_s - EPS` 即通过。
 - 无接触或无满足段返回 `False`；非法输入抛 `ValueError`；不修改输入。
+
+### `observed_window`（草稿）
+
+- 只读取 `time_s`（至少 2 个样本、严格递增、有限）：总时长
+  `time_s[-1] - time_s[0] >= min_duration_s - EPS` 且最大相邻间隔
+  `max(diff(time_s)) <= max_sample_gap_s + EPS`。
+- `max_sample_gap_s` 必须为正，`min_duration_s >= 0`。
+
+### `upright`（草稿）
+
+- 读取位姿四元数（wxyz，归一化）：`axis_z = 1 - 2*(q_x^2 + q_y^2)`，
+  `tilt_deg = degrees(arccos(clip(axis_z, -1, 1)))`；倒立为 180°。
+- 传入数组内所有样本 `tilt_deg <= max_tilt_deg + EPS` 才通过；只读给定窗口，
+  允许单样本（便于初始状态检查）；`max_tilt_deg >= 0`。
+
+### `on_table`（草稿）
+
+- 最低点公式与 `lifted` 相同：
+  `bottom = z - table_z_m - (height/2)*|axis_z| - radius*sin(tilt)`。
+- 传入数组内所有样本 `abs(bottom - clearance_m) <= tolerance_m + EPS` 才通过；
+  只读给定窗口，允许单样本；`tolerance_m >= 0`、`clearance_m >= 0`。
+
+### `linear_still`（草稿）
+
+- 同时约束 `can_velocity`/`object_velocity` 的线速度部分
+  `norm(velocity[:, 3:])` 与位姿中心差分速度 `norm(diff(center))/dt`；
+  传入数组内所有样本/相邻步 `<= max_speed_m_s + EPS` 才通过。
+- 至少 2 个样本；`max_speed_m_s >= 0`。
+
+### `angular_still`（草稿）
+
+- 同时约束速度字段角速度部分 `norm(velocity[:, :3])` 与相邻四元数差分角速度
+  `2*arccos(clip(abs(dot(q_i, q_{i+1})), 0, 1))/dt`；`q` 与 `-q` 等价；
+  传入数组内所有样本/相邻步 `<= max_speed_rad_s + EPS` 才通过。
+- 至少 2 个样本；`max_speed_rad_s >= 0`。
