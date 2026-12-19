@@ -260,3 +260,166 @@ def test_slice_episode_windows_pose_contacts_and_fields():
         bad["contact_forces"] = np.zeros((pair_count, 6))
         with pytest.raises(ValueError):
             slice_episode(bad, 1, 2)
+
+
+# ---- 审查修复回归测试（2026-12-19） ----
+
+GAP = 0.1
+SUSTAINED = ("lifted", "in_region", "inside", "grasped", "contact")
+
+
+def _pad_scene(**overrides):
+    scene = make_scene(gripper_pad_geom_ids=[{1}, {2}], can_geom_ids={5})
+    scene.update(overrides)
+    return scene
+
+
+def _sustained_call(name, arrays, scene, **kwargs):
+    defaults = {
+        "lifted": {"clearance_m": 0.01},
+        "in_region": {"region_radius_m": 0.10},
+        "inside": {},
+        "grasped": {"contact_distance_m": 0.0, "normal_force_n": 0.02},
+        "contact": {"geom_ids_a": (1,), "geom_ids_b": (5,),
+                    "contact_distance_m": 0.0, "normal_force_n": 0.02},
+    }[name]
+    return PREDICATES[name](arrays, scene, **{**defaults, **kwargs})
+
+
+def _sustained_arrays(time_s):
+    n = len(time_s)
+    arrays = make_pose_arrays([[0.0, 0.0, 0.06]] * n, time_s=time_s)
+    both_pads = [((1, 5), -0.001, 0.05), ((2, 5), -0.001, 0.05)]
+    arrays.update(make_arrays([both_pads] * n, time_s=time_s))
+    return arrays
+
+
+@pytest.mark.parametrize("name", SUSTAINED)
+def test_sustained_predicates_require_max_sample_gap(name):
+    with pytest.raises(TypeError):
+        _sustained_call(name, _sustained_arrays([0.0, 0.1]), _pad_scene())
+
+
+@pytest.mark.parametrize("name", SUSTAINED)
+def test_sustained_run_breaks_at_sample_gap(name):
+    arrays = _sustained_arrays([0.0, 0.1, 0.6])
+    scene = _pad_scene()
+    call = lambda **kw: _sustained_call(name, arrays, scene, **kw)
+    assert call(max_sample_gap_s=GAP, min_duration_s=0.1) is True
+    assert call(max_sample_gap_s=GAP, min_duration_s=0.1 + 1e-6) is False
+    assert call(max_sample_gap_s=0.5, min_duration_s=0.6) is True
+    assert call(max_sample_gap_s=0.5 - 1e-6, min_duration_s=0.6) is False
+
+
+@pytest.mark.parametrize("name", SUSTAINED)
+@pytest.mark.parametrize("gap", [0.0, -0.1, float("nan"), True, "bad"])
+def test_sustained_predicates_reject_bad_max_sample_gap(name, gap):
+    with pytest.raises(ValueError):
+        _sustained_call(name, _sustained_arrays([0.0, 0.1]), _pad_scene(),
+                        max_sample_gap_s=gap)
+
+
+@pytest.mark.parametrize("name", ("lifted", "in_region", "inside"))
+def test_per_frame_predicates_accept_single_sample(name):
+    arrays = make_pose_arrays([[0.0, 0.0, 0.06]])
+    scene = make_scene()
+    assert _sustained_call(name, arrays, scene, max_sample_gap_s=GAP) is True
+    assert _sustained_call(
+        name, arrays, scene, max_sample_gap_s=GAP, min_duration_s=0.01
+    ) is False
+
+
+def test_grasped_requires_every_pad_group():
+    scene = _pad_scene()
+    call = lambda frames: _sustained_call(
+        "grasped", make_arrays(frames), scene, max_sample_gap_s=GAP
+    )
+    one_pad = [((1, 5), -0.001, 0.05)]
+    both = [((1, 5), -0.001, 0.05), ((5, 2), -0.001, 0.05)]
+    arm_and_pad = [((1, 5), -0.001, 0.05), ((3, 5), -0.001, 0.05)]
+    weak_second = [((1, 5), -0.001, 0.05), ((2, 5), -0.001, 0.01)]
+    assert call([one_pad, one_pad]) is False
+    assert call([arm_and_pad, arm_and_pad]) is False
+    assert call([weak_second, weak_second]) is False
+    assert call([[], both]) is True
+    multi = _pad_scene(gripper_pad_geom_ids=[{1, 7}, {2, 8}])
+    frames = [[((7, 5), -0.001, 0.05), ((8, 5), -0.001, 0.05)]] * 2
+    assert _sustained_call(
+        "grasped", make_arrays(frames), multi, max_sample_gap_s=GAP
+    ) is True
+
+
+@pytest.mark.parametrize("overrides", [
+    {"gripper_pad_geom_ids": None},
+    {"gripper_pad_geom_ids": [{1}]},
+    {"gripper_pad_geom_ids": [{1}, set()]},
+    {"gripper_pad_geom_ids": [{1, 2}, {2}]},
+    {"gripper_pad_geom_ids": [{1}, {5}]},
+    {"gripper_pad_geom_ids": 1},
+    {"gripper_pad_geom_ids": [1, 2]},
+], ids=["missing", "single_group", "empty_group", "overlapping_groups",
+        "overlaps_object", "non_collection", "flat_ids"])
+def test_grasped_rejects_bad_pad_groups(overrides):
+    scene = _pad_scene(**overrides)
+    if scene["gripper_pad_geom_ids"] is None:
+        del scene["gripper_pad_geom_ids"]
+    with pytest.raises(ValueError):
+        _sustained_call("grasped", _sustained_arrays([0.0, 0.1]), scene,
+                        max_sample_gap_s=GAP)
+
+
+def test_grasped_no_longer_reads_robot_geom_ids():
+    scene = make_scene(can_geom_ids={5}, robot_geom_ids={1, 2})
+    del scene["gripper_pad_geom_ids"]
+    with pytest.raises(ValueError):
+        _sustained_call("grasped", _sustained_arrays([0.0, 0.1]), scene,
+                        max_sample_gap_s=GAP)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"normal_force_n": -0.01},
+    {"normal_force_n": True},
+    {"contact_distance_m": True},
+    {"min_duration_s": True},
+], ids=["negative_force", "bool_force", "bool_distance", "bool_duration"])
+def test_contact_rejects_negative_force_and_bool_thresholds(overrides):
+    with pytest.raises(ValueError):
+        _sustained_call("contact", _sustained_arrays([0.0, 0.1]), _pad_scene(),
+                        max_sample_gap_s=GAP, **overrides)
+
+
+def test_contact_accepts_negative_distance_threshold():
+    arrays = make_arrays([[((1, 5), -0.002, 0.05)]] * 2)
+    call = lambda d: _sustained_call(
+        "contact", arrays, {}, max_sample_gap_s=GAP, contact_distance_m=d
+    )
+    assert call(-0.002) is True
+    assert call(-0.002 - 1e-6) is False
+
+
+def test_inside_rejects_unsatisfiable_margin_and_region_radius_alias():
+    arrays = make_pose_arrays([[0.0, 0.0, 0.05]] * 2)
+    call = lambda scene, **kw: _sustained_call(
+        "inside", arrays, scene, max_sample_gap_s=GAP, **kw
+    )
+    assert call(make_scene(), boundary_margin_m=0.08) is True
+    with pytest.raises(ValueError):
+        call(make_scene(), boundary_margin_m=0.081)
+    alias = make_scene(region_radius_m=0.10)
+    del alias["target_radius_m"]
+    with pytest.raises(ValueError):
+        call(alias)
+
+
+def test_angular_still_resolves_tiny_rotation_steps():
+    arrays = _motion([[0, 0, 0]] * 2, np.zeros((2, 6)), time_s=[0.0, 0.1],
+                     quats=np.array([quat_x(0.0), quat_x(2e-8)]))
+    assert PREDICATES["angular_still"](arrays, {}, max_speed_rad_s=2.1e-7) is True
+    assert PREDICATES["angular_still"](arrays, {}, max_speed_rad_s=1.9e-7) is False
+
+
+def test_upright_rejects_tilt_limit_above_180():
+    arrays = make_pose_arrays([[0, 0, 0]] * 2, quats=quat_x(np.pi))
+    assert PREDICATES["upright"](arrays, {}, max_tilt_deg=180.0) is True
+    with pytest.raises(ValueError):
+        PREDICATES["upright"](arrays, {}, max_tilt_deg=180.1)

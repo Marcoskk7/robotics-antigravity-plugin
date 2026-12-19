@@ -78,6 +78,7 @@ def call_contact(arrays, **overrides):
         "geom_ids_b": (2,),
         "contact_distance_m": 0.0,
         "normal_force_n": 0.02,
+        "max_sample_gap_s": 1.0,
     }
     arguments.update(overrides)
     return PREDICATES["contact"](arrays, {"unused": True}, **arguments)
@@ -246,7 +247,7 @@ def make_scene(**overrides):
         "target_radius_m": 0.10,
         "can_radius_m": 0.02,
         "can_height_m": 0.10,
-        "robot_geom_ids": {1, 2},
+        "gripper_pad_geom_ids": [{1}, {2}],
         "can_geom_ids": {5, 6},
     }
     scene.update(overrides)
@@ -254,23 +255,25 @@ def make_scene(**overrides):
 
 
 def call_lifted(arrays, scene=None, **overrides):
-    arguments = {"clearance_m": 0.01}
+    arguments = {"clearance_m": 0.01, "max_sample_gap_s": 1.0}
     arguments.update(overrides)
     return PREDICATES["lifted"](arrays, make_scene() if scene is None else scene, **arguments)
 
 
 def call_in_region(arrays, scene=None, **overrides):
-    arguments = {"region_radius_m": 0.10}
+    arguments = {"region_radius_m": 0.10, "max_sample_gap_s": 1.0}
     arguments.update(overrides)
     return PREDICATES["in_region"](arrays, make_scene() if scene is None else scene, **arguments)
 
 
 def call_inside(arrays, scene=None, **overrides):
-    return PREDICATES["inside"](arrays, make_scene() if scene is None else scene, **overrides)
+    arguments = {"max_sample_gap_s": 1.0}
+    arguments.update(overrides)
+    return PREDICATES["inside"](arrays, make_scene() if scene is None else scene, **arguments)
 
 
 def call_grasped(arrays, scene=None, **overrides):
-    arguments = {"contact_distance_m": 0.0, "normal_force_n": 0.02}
+    arguments = {"contact_distance_m": 0.0, "normal_force_n": 0.02, "max_sample_gap_s": 1.0}
     arguments.update(overrides)
     return PREDICATES["grasped"](arrays, make_scene() if scene is None else scene, **arguments)
 
@@ -350,7 +353,7 @@ def test_lifted_accepts_object_aliases():
     assert call_lifted(pose, scene, clearance_m=0.01) is True
 
 
-@pytest.mark.parametrize("case", POSE_CASES)
+@pytest.mark.parametrize("case", [c for c in POSE_CASES if c != "short"])
 def test_lifted_rejects_invalid_pose_arrays(case):
     with pytest.raises(ValueError):
         call_lifted(invalid_pose_arrays(case), make_scene())
@@ -425,7 +428,7 @@ def test_in_region_accepts_object_pose_alias():
     assert call_in_region(arrays, make_scene(), region_radius_m=0.1) is True
 
 
-@pytest.mark.parametrize("case", POSE_CASES)
+@pytest.mark.parametrize("case", [c for c in POSE_CASES if c != "short"])
 def test_in_region_rejects_invalid_pose_arrays(case):
     with pytest.raises(ValueError):
         call_in_region(invalid_pose_arrays(case), make_scene(), region_radius_m=0.1)
@@ -506,15 +509,15 @@ def test_inside_uses_any_consecutive_run():
     assert call_inside(spike, min_duration_s=0.01) is False
 
 
-def test_inside_accepts_object_aliases_and_region_radius_alias():
+def test_inside_accepts_object_aliases():
     scene = make_scene()
-    del scene["target_radius_m"], scene["can_radius_m"], scene["can_height_m"]
-    scene.update(region_radius_m=0.10, object_radius_m=0.02, object_height_m=0.10)
+    del scene["can_radius_m"], scene["can_height_m"]
+    scene.update(object_radius_m=0.02, object_height_m=0.10)
     arrays = make_pose_arrays([[0.08, 0.0, 0.0], [0.08, 0.0, 0.0]], pose_key="object_pose")
     assert call_inside(arrays, scene) is True
 
 
-@pytest.mark.parametrize("case", POSE_CASES)
+@pytest.mark.parametrize("case", [c for c in POSE_CASES if c != "short"])
 def test_inside_rejects_invalid_pose_arrays(case):
     with pytest.raises(ValueError):
         call_inside(invalid_pose_arrays(case), make_scene())
@@ -559,8 +562,8 @@ def test_inside_rejects_bad_thresholds(overrides):
 
 def test_grasped_requires_sustained_robot_object_load_bearing_contact():
     frames = [
-        [((5, 1), -0.001, 0.05)],
-        [((1, 5), -0.001, 0.05)],
+        [((5, 1), -0.001, 0.05), ((2, 6), -0.001, 0.05)],
+        [((1, 5), -0.001, 0.05), ((6, 2), -0.001, 0.05)],
     ]
     arrays = make_arrays(frames, time_s=[0.0, 0.1])
     assert call_grasped(arrays) is True
@@ -575,6 +578,7 @@ def test_grasped_ignores_other_pairs_and_non_load_bearing_rows():
         ((1, 7), -0.001, 0.10),
         ((1, 5), -0.001, 0.01),
         ((1, 5), 0.001, 0.10),
+        ((2, 6), -0.001, 0.10),
     ], []]
     arrays = make_arrays(frames)
     assert call_grasped(arrays) is False
@@ -583,7 +587,7 @@ def test_grasped_ignores_other_pairs_and_non_load_bearing_rows():
 
 
 def test_grasped_uses_scene_ownership_aliases():
-    arrays = make_arrays([[((1, 5), -0.001, 0.05)], []])
+    arrays = make_arrays([[((1, 5), -0.001, 0.05), ((2, 5), -0.001, 0.05)], []])
     scene_alias = make_scene()
     del scene_alias["can_geom_ids"]
     scene_alias["object_geom_ids"] = {5}
@@ -595,15 +599,15 @@ def test_grasped_uses_scene_ownership_aliases():
 def test_grasped_rejects_missing_or_invalid_ownership():
     arrays = make_arrays([[], [((1, 5), -0.001, 0.05)]])
     missing_robot = make_scene()
-    del missing_robot["robot_geom_ids"]
+    del missing_robot["gripper_pad_geom_ids"]
     missing_object = make_scene()
     del missing_object["can_geom_ids"]
     bad_scenes = [
         missing_robot,
         missing_object,
-        make_scene(robot_geom_ids=set()),
-        make_scene(robot_geom_ids={1, 5}, can_geom_ids={5, 6}),
-        make_scene(robot_geom_ids={1.0, 2.0}),
+        make_scene(gripper_pad_geom_ids=[set(), {2}]),
+        make_scene(gripper_pad_geom_ids=[{1, 5}, {2}], can_geom_ids={5, 6}),
+        make_scene(gripper_pad_geom_ids=[{1.0}, {2.0}]),
     ]
     for scene in bad_scenes:
         with pytest.raises(ValueError):
@@ -641,16 +645,18 @@ def test_predicates_do_not_mutate_inputs(name):
     arrays_before = {key: value.copy() for key, value in arrays.items()}
     scene_before = copy.deepcopy(scene)
     if name == "lifted":
-        PREDICATES[name](arrays, scene, clearance_m=0.01)
+        PREDICATES[name](arrays, scene, clearance_m=0.01, max_sample_gap_s=1.0)
     elif name == "in_region":
-        PREDICATES[name](arrays, scene, region_radius_m=0.10)
+        PREDICATES[name](arrays, scene, region_radius_m=0.10, max_sample_gap_s=1.0)
     elif name == "inside":
-        PREDICATES[name](arrays, scene)
+        PREDICATES[name](arrays, scene, max_sample_gap_s=1.0)
     elif name == "grasped":
-        PREDICATES[name](arrays, scene, contact_distance_m=0.0, normal_force_n=0.02)
+        PREDICATES[name](arrays, scene, contact_distance_m=0.0, normal_force_n=0.02,
+                         max_sample_gap_s=1.0)
     elif name == "contact":
         PREDICATES[name](arrays, scene, geom_ids_a=(1,), geom_ids_b=(5,),
-                         contact_distance_m=0.0, normal_force_n=0.02)
+                         contact_distance_m=0.0, normal_force_n=0.02,
+                         max_sample_gap_s=1.0)
     elif name == "observed_window":
         PREDICATES[name](arrays, scene, min_duration_s=0.05, max_sample_gap_s=0.2)
     elif name == "upright":
