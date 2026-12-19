@@ -1,142 +1,54 @@
-"""Task-agnostic demonstration collection with replay-verifiable episodes."""
+"""Task-agnostic demonstration collection into robomimic-style HDF5 files."""
 
 from __future__ import annotations
 
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import mujoco
 import numpy as np
 
-from dataset import episode_stem, sha256, write_json
-from episode import integration_state, model_hash
-from task import ExpertStep, Task, default_pack
+from dataset import ENV_TYPE, STATE_SPEC, create_file, demo_name, state_layout, write_demo
+from replay import assemble_arrays, control_ratio, integration_state
+from task import ExpertStep, Task
+
+BuildResult = tuple[Any, Any, dict[str, Any]]
 
 
-def collect_episode(
-    task: Task,
-    seed: int,
-    folder: Path,
-    *,
-    build_result: tuple[Any, Any, dict[str, Any], str] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Roll out the task expert for one seed and write an episode to ``folder``."""
-    model, robot, properties, model_hash = build_result or task.build()
-    begin = time.perf_counter()
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    data, scene = task.initialize(model, robot, properties, seed)
+def require_instruction(task: Task) -> str:
+    instruction = getattr(task, "instruction", None)
+    if not isinstance(instruction, str) or not instruction.strip():
+        raise ValueError(f"task {task.name!r} must define a non-empty instruction")
+    return instruction
 
-    initial_qpos, initial_qvel = data.qpos.copy(), data.qvel.copy()
-    initial_state = integration_state(model, data)
-    states: list[dict[str, Any]] = [dict(task.state(model, data, robot))]
-    controls: list[np.ndarray] = []
-    phase_names: list[str] = []
-    phase_ids: list[int] = []
-    extras: dict[str, list[Any]] = {}
-    phase_id = 0
-    previous_phase: str | None = None
-    for step in task.expert(model, data, robot, properties, scene):
-        if not isinstance(step, ExpertStep):
-            step = ExpertStep(*step)
-        ctrl = np.asarray(step.ctrl, dtype=np.float64)
-        if ctrl.shape != data.ctrl.shape:
-            raise ValueError(f"ctrl shape mismatch: {ctrl.shape} != {data.ctrl.shape}")
-        data.ctrl[:] = ctrl
-        controls.append(data.ctrl.copy())
-        if step.name != previous_phase:
-            if previous_phase is not None:
-                phase_id += 1
-            previous_phase = step.name
-        phase_names.append(step.name)
-        phase_ids.append(phase_id)
-        if step.extra:
-            for key, value in step.extra.items():
-                extras.setdefault(key, []).append(np.asarray(value, dtype=np.float64))
-        for _ in range(round(task.control_dt / model.opt.timestep)):
-            mujoco.mj_step(model, data)
-        mujoco.mj_forward(model, data)
-        states.append(dict(task.state(model, data, robot)))
-    if not controls:
-        raise ValueError("expert produced no control steps")
 
-    arrays = dict(task.pack(states) if task.pack else default_pack(states))
-    arrays["ctrl"] = np.asarray(controls, dtype=np.float64)
-    arrays["phase_id"] = np.asarray(phase_ids, dtype=np.int64)
-    arrays["phase_name"] = np.asarray(phase_names)
-    arrays["initial_qpos"] = initial_qpos
-    arrays["initial_qvel"] = initial_qvel
-    arrays["initial_integration_state"] = initial_state
-    arrays["seed"] = np.asarray(seed)
-    arrays["model_sha256"] = np.asarray(model_hash)
-    for key, values in extras.items():
-        if key in arrays:
-            raise ValueError(f"expert extra field collides with state field: {key}")
-        arrays[key] = np.asarray(values)
-    if task.initial_arrays is not None:
-        for key, value in task.initial_arrays(data, scene).items():
-            arrays[key] = np.asarray(value)
-    for key, value in arrays.items():
-        if value.dtype.kind in "fc" and not np.isfinite(value).all():
-            raise ValueError(f"{seed}: non-finite value in {key}")
+MODEL_XML_KEY = "model_xml"
 
-    path = folder / f"{episode_stem(seed)}.npz"
-    np.savez_compressed(path, **arrays)
-    facts = dict(task.facts(arrays, scene)) if task.facts is not None else {}
-    write_json(folder / f"{episode_stem(seed)}.facts.json", facts)
 
-    phase_order: list[str] = []
-    for name in phase_names:
-        if not phase_order or phase_order[-1] != name:
-            phase_order.append(name)
-    meta: dict[str, Any] = {
-        "seed": int(seed),
-        "npz": path.name,
-        "npz_sha256": sha256(path),
-        "facts": f"{episode_stem(seed)}.facts.json",
-        "model_sha256": model_hash,
-        "scene": scene,
+def model_xml(properties: Mapping[str, Any]) -> str:
+    """MJCF description of the scene (D1: descriptive only, never used to rebuild).
+
+    Tasks put ``MjSpec.to_xml()`` under ``properties["model_xml"]`` in ``build()``.
+    """
+    return str(properties.get(MODEL_XML_KEY, ""))
+
+
+def dataset_meta(task: Task, build_result: BuildResult) -> dict[str, Any]:
+    """``data.attrs["foundry_meta"]`` content for ``task`` and its built model."""
+    model, robot, _ = build_result
+    extras = dict(task.manifest_extras(model, robot)) if task.manifest_extras is not None else {}
+    return {
+        "task": task.name,
+        "instruction": require_instruction(task),
+        "cameras": list(task.cameras),
+        "asset_revisions": dict(task.asset_revisions),
+        "mujoco_version": mujoco.__version__,
+        "state_spec": int(STATE_SPEC),
+        "state_layout": state_layout(model),
+        "dimensions": [model.nq, model.nv, model.nu],
         "control_dt_s": task.control_dt,
         "physics_dt_s": float(model.opt.timestep),
-        "steps": len(controls),
-        "wall_seconds": time.perf_counter() - begin,
-        "phase_names": phase_order,
-        "integration_state_type": int(mujoco.mjtState.mjSTATE_INTEGRATION),
-    }
-    if "ik_residual" in arrays:
-        meta["max_ik_residual"] = float(np.max(arrays["ik_residual"]))
-    write_json(folder / f"{episode_stem(seed)}.json", meta)
-    return meta, facts
-
-
-def collect_dataset(
-    task: Task,
-    seeds: Iterable[int],
-    folder: Path,
-    *,
-    build_result: tuple[Any, Any, dict[str, Any], str] | None = None,
-    progress: bool = False,
-) -> dict[str, Any]:
-    """Collect one dataset folder over ``seeds`` and write its manifest."""
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    build_result = build_result or task.build()
-    model, robot, _, digest = build_result
-    records = []
-    begin = time.perf_counter()
-    for seed in seeds:
-        meta, _ = collect_episode(task, int(seed), folder, build_result=build_result)
-        records.append(meta)
-        if progress:
-            print(seed, "seconds", round(meta["wall_seconds"], 2), flush=True)
-    extras = dict(task.manifest_extras(model, robot)) if task.manifest_extras is not None else {}
-    manifest: dict[str, Any] = {
-        "schema": task.schema,
-        "task": task.name,
-        "model_sha256": digest,
-        "episodes": records,
-        "total_seconds": time.perf_counter() - begin,
         "actuator_names": [model.actuator(i).name for i in range(model.nu)],
         "geometry_names": [model.geom(i).name for i in range(model.ngeom)],
         "qpos_joints": [
@@ -148,53 +60,120 @@ def collect_dataset(
             for i in range(model.njnt)
         ],
         "ctrl_range": model.actuator_ctrlrange.tolist(),
-        **extras,
+        "manifest_extras": extras,
     }
-    write_json(folder / "manifest.json", manifest)
-    return manifest
 
 
-def replay_dataset_episode(
-    model: Any,
-    folder: Path,
-    entry: dict[str, Any],
-    control_dt: float,
-    threshold: float = 1e-12,
-) -> dict[str, Any]:
-    """Replay an episode from its initial integration state using only ``ctrl``."""
-    if not np.isfinite(threshold) or threshold <= 0:
-        raise ValueError("threshold must be a finite positive number")
-    folder = Path(folder)
-    path = folder / entry["npz"]
-    if sha256(path) != entry["npz_sha256"]:
-        raise ValueError(f"episode hash mismatch: {path}")
-    with np.load(path, allow_pickle=False) as file:
-        arrays = {key: file[key] for key in file.files}
-    if model_hash(model) != entry["model_sha256"]:
-        return {"accepted": False, "reason": "model_hash_mismatch", "max_error": None}
-    if str(arrays["model_sha256"].item()) != entry["model_sha256"]:
-        return {"accepted": False, "reason": "model_hash_mismatch", "max_error": None}
-    state_spec = mujoco.mjtState.mjSTATE_INTEGRATION
-    data = mujoco.MjData(model)
-    mujoco.mj_setState(model, data, arrays["initial_integration_state"], state_spec)
-    mujoco.mj_forward(model, data)
-    max_error = 0.0
-    ratio = round(control_dt / model.opt.timestep)
-    for index, ctrl in enumerate(arrays["ctrl"]):
+def env_args(task: Task, build_result: BuildResult) -> dict[str, Any]:
+    _, _, properties = build_result
+    return {
+        "env_name": task.name,
+        "type": ENV_TYPE,
+        "env_type": ENV_TYPE,
+        "env_kwargs": {
+            "instruction": require_instruction(task),
+            "control_dt_s": task.control_dt,
+            "build_properties": {k: v for k, v in properties.items() if k != MODEL_XML_KEY},
+            "asset_revisions": dict(task.asset_revisions),
+        },
+    }
+
+
+def _run_expert(task: Task, model: Any, data: Any, robot: Any, properties: Any, scene: Any):
+    records = [dict(task.state(model, data, robot))]
+    states, controls, phase_ids, phase_runs = [], [], [], []
+    extras: dict[str, list[Any]] = {}
+    ratio = control_ratio(task, model)
+    for step in task.expert(model, data, robot, properties, scene):
+        if not isinstance(step, ExpertStep):
+            step = ExpertStep(*step)
+        ctrl = np.asarray(step.ctrl, dtype=np.float64)
+        if ctrl.shape != data.ctrl.shape:
+            raise ValueError(f"ctrl shape mismatch: {ctrl.shape} != {data.ctrl.shape}")
+        states.append(integration_state(model, data))
         data.ctrl[:] = ctrl
+        controls.append(data.ctrl.copy())
+        if not phase_runs or phase_runs[-1] != step.name:
+            phase_runs.append(step.name)
+        phase_ids.append(len(phase_runs) - 1)
+        for key, value in (step.extra or {}).items():
+            extras.setdefault(key, []).append(np.asarray(value, dtype=np.float64))
         for _ in range(ratio):
             mujoco.mj_step(model, data)
         mujoco.mj_forward(model, data)
-        error = max(
-            float(np.max(np.abs(data.qpos - arrays["qpos"][index + 1]))),
-            float(np.max(np.abs(data.qvel - arrays["qvel"][index + 1]))),
-        )
-        max_error = max(max_error, error)
-        if error >= threshold:
-            return {
-                "accepted": False,
-                "reason": "state_error_exceeds_threshold",
-                "first_error_step": index + 1,
-                "max_error": max_error,
-            }
-    return {"accepted": max_error < threshold, "reason": "ok", "max_error": max_error}
+        records.append(dict(task.state(model, data, robot)))
+    if not controls:
+        raise ValueError("expert produced no control steps")
+    expert = {"phase_id": np.asarray(phase_ids, dtype=np.int64)}
+    for key, values in extras.items():
+        if key == "phase_id":
+            raise ValueError("expert extra field 'phase_id' is reserved")
+        expert[key] = np.asarray(values)
+    return records, np.asarray(states), np.asarray(controls), phase_runs, expert
+
+
+def collect_episode(
+    task: Task,
+    seed: int,
+    file: Any,
+    name: str,
+    *,
+    build_result: BuildResult,
+    ep_extra: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Roll out the expert for ``seed`` and write demo ``name`` into open ``file``."""
+    model, robot, properties = build_result
+    begin = time.perf_counter()
+    data, scene = task.initialize(model, robot, properties, seed)
+    initial_qpos, initial_qvel = data.qpos.copy(), data.qvel.copy()
+    records, states, controls, phase_runs, expert = _run_expert(
+        task, model, data, robot, properties, scene
+    )
+    final_state = integration_state(model, data)
+    arrays = assemble_arrays(
+        task, records, actions=controls, phase_ids=expert["phase_id"], phase_names=phase_runs,
+        expert=expert, initial_qpos=initial_qpos, initial_qvel=initial_qvel,
+        initial_state=states[0], seed=seed, data=data, scene=scene,
+    )
+    facts = dict(task.facts(arrays, scene)) if task.facts is not None else {}
+    ep_meta: dict[str, Any] = {
+        "seed": int(seed),
+        "scene": scene,
+        "phase_names": phase_runs,
+        "wall_seconds": time.perf_counter() - begin,
+        "facts": facts,
+        **dict(ep_extra or {}),
+    }
+    if "ik_residual" in expert:
+        ep_meta["max_ik_residual"] = float(np.max(expert["ik_residual"]))
+    write_demo(
+        file, name, states=states, final_state=final_state, actions=controls,
+        ep_meta=ep_meta, model_file=model_xml(properties), expert=expert,
+    )
+    return {"demo": name, **ep_meta, "num_samples": len(controls)}, arrays
+
+
+def collect_dataset(
+    task: Task,
+    seeds: Iterable[int],
+    path: Path,
+    *,
+    build_result: BuildResult | None = None,
+    progress: bool = False,
+    ep_extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Collect one HDF5 dataset over ``seeds`` (``demo_i`` in seed order)."""
+    require_instruction(task)
+    build_result = build_result or task.build()
+    begin = time.perf_counter()
+    meta = dataset_meta(task, build_result)
+    episodes = []
+    with create_file(Path(path), env_args=env_args(task, build_result), meta=meta) as file:
+        for index, seed in enumerate(seeds):
+            entry, _ = collect_episode(
+                task, int(seed), file, demo_name(index), build_result=build_result, ep_extra=ep_extra
+            )
+            episodes.append(entry)
+            if progress:
+                print(seed, "seconds", round(entry["wall_seconds"], 2), flush=True)
+    return {**meta, "path": str(path), "episodes": episodes, "total_seconds": time.perf_counter() - begin}

@@ -12,8 +12,8 @@ import numpy as np
 import torch
 
 import closed_loop_common as common
-from closed_loop_data import dataset_manifest_info
-from dataset import sha256
+from closed_loop_data import dataset_file_info
+from frozen_judge import sha256
 from evaluate import wilson
 
 
@@ -238,7 +238,7 @@ def source_hashes() -> dict[str, str]:
         common.SCRIPTS_DIR / "collect.py",
         common.SCRIPTS_DIR / "degrade.py",
         common.SCRIPTS_DIR / "dataset.py",
-        common.SCRIPTS_DIR / "episode.py",
+        common.SCRIPTS_DIR / "replay.py",
         common.SCRIPTS_DIR / "evaluate.py",
         common.SCRIPTS_DIR / "frozen_judge.py",
         common.SCRIPTS_DIR / "train_student.py",
@@ -286,13 +286,26 @@ def build_student_data_payload(
         "failure_labels": failures["labels"],
         "mixed_fail_labels": mixed["labels"],
         "mixed_reference_check": degradation_stage["mixed_reference_check"],
-        "datasets": {
-            "clean": dataset_manifest_info(clean_stage["dir"], clean_stage["manifest"]),
-            "noise30": dataset_manifest_info(noise["dir"], noise["manifest"]),
-            "subset25": dataset_manifest_info(subset["dir"], subset["manifest"]),
-            "failures": dataset_manifest_info(failures["dir"], failures["manifest"]),
-            "mixed_fail": dataset_manifest_info(mixed["dir"], mixed["manifest"]),
-        },
+        "datasets": _dataset_files(clean_stage, degradation_stage),
+    }
+
+
+def _dataset_files(
+    clean_stage: Mapping[str, Any], degradation_stage: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    noise, subset = degradation_stage["noise"], degradation_stage["subset"]
+    failures, mixed = degradation_stage["failures"], degradation_stage["mixed"]
+    clean_meta = clean_stage["meta"]
+    return {
+        "clean": dataset_file_info(clean_stage["path"], clean_meta),
+        "noise30": dataset_file_info(
+            noise["path"], clean_meta, action_label=noise["action_label"]
+        ),
+        "subset25": dataset_file_info(
+            subset["path"], clean_meta, filter_key=subset["filter_key"]
+        ),
+        "failures": dataset_file_info(failures["path"], failures["meta"]),
+        "mixed_fail": dataset_file_info(mixed["path"], mixed["meta"]),
     }
 
 
@@ -300,29 +313,29 @@ def build_dataset_info(
     clean_stage: Mapping[str, Any],
     degradation_stage: Mapping[str, Any],
 ) -> dict[str, Any]:
-    noise, subset = degradation_stage["noise"], degradation_stage["subset"]
     failures, mixed = degradation_stage["failures"], degradation_stage["mixed"]
+    files = _dataset_files(clean_stage, degradation_stage)
     return {
         "clean": {
-            **dataset_manifest_info(clean_stage["dir"], clean_stage["manifest"]),
+            **files["clean"],
             "labels": clean_stage["labels"],
             "replay": clean_stage["replay"],
         },
-        "noise30": dataset_manifest_info(noise["dir"], noise["manifest"]),
+        "noise30": files["noise30"],
         "subset25": {
-            **dataset_manifest_info(subset["dir"], subset["manifest"]),
+            **files["subset25"],
             "selection_seed": common.SUBSET_SELECTION_SEED,
         },
         "failures": {
-            **dataset_manifest_info(failures["dir"], failures["manifest"]),
+            **files["failures"],
             "labels": failures["labels"],
             "replay": failures["replay"],
-            "failure_type_counts": failures["manifest"]["failure_type_counts"],
+            "failure_type_counts": failures["meta"]["variants"]["failures"]["failure_type_counts"],
         },
         "mixed_fail": {
-            **dataset_manifest_info(mixed["dir"], mixed["manifest"]),
+            **files["mixed_fail"],
             "labels": mixed["labels"],
-            "failure_fraction": mixed["manifest"]["failure_fraction"],
+            "failure_fraction": mixed["meta"]["variants"]["mixed_fail"]["failure_fraction"],
             "mixed_reference_check": degradation_stage["mixed_reference_check"],
         },
     }
@@ -332,7 +345,7 @@ def build_provenance(
     *,
     judge_dir: Path,
     judge_hashes: Mapping[str, str],
-    model_sha: str,
+    asset_revisions: Mapping[str, str],
     train_seeds_path: Path,
     held_out_seeds_sha: str,
     resolved_asset_dir: Path,
@@ -344,17 +357,14 @@ def build_provenance(
     return {
         "judge_sha256": dict(judge_hashes),
         "judge_frozen_sha256": sha256(judge_dir / "FROZEN.sha256"),
-        "model_sha256": model_sha,
+        "asset_revisions": dict(asset_revisions),
         "train_seeds_sha256": sha256(train_seeds_path),
         "held_out_seeds_sha256": held_out_seeds_sha,
         "asset_dir": str(resolved_asset_dir),
         "asset_properties_sha256": sha256(resolved_asset_dir / "properties.json"),
-        "dataset_manifest_sha256": {
-            "clean": dataset_info["clean"]["manifest_sha256"],
-            "noise30": dataset_info["noise30"]["manifest_sha256"],
-            "subset25": dataset_info["subset25"]["manifest_sha256"],
-            "failures": dataset_info["failures"]["manifest_sha256"],
-            "mixed_fail": dataset_info["mixed_fail"]["manifest_sha256"],
+        "dataset_files": {
+            name: {k: v for k, v in info.items() if k in ("file", "filter_key", "action_label")}
+            for name, info in dataset_info.items()
         },
         "source_sha256": source_hashes(),
         "versions": {
@@ -391,8 +401,8 @@ def _training_results_payload(
                     "transitions",
                     "weights",
                     "weights_sha256",
-                    "model_sha256",
-                    "dataset_manifest_sha256",
+                    "asset_revisions",
+                    "dataset_source",
                     "normalized_train_mse",
                     "wall_seconds",
                 )
@@ -435,7 +445,7 @@ def build_results_payload(
         "task": task_name,
         "expert_success_rate": clean_stage["labels"]["success_rate"],
         "expert_successes": clean_stage["labels"]["successes"],
-        "demonstration_count": len(clean_stage["manifest"]["episodes"]),
+        "demonstration_count": len(clean_stage["meta"]["episodes"]),
         "replay_pass_rate": clean_stage["replay"]["pass_rate"],
         "student_held_out_success_rate": {
             row["dataset"]: row["success_rate_mean"] for row in rows

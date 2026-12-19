@@ -1,10 +1,18 @@
 """Task-agnostic one-page batch report: keyframe mosaic, headline numbers, failure taxonomy.
 
 Keyframes are rendered with MuJoCo offscreen rendering (``mujoco.Renderer``)
-while *replaying* a trajectory from its ``initial_integration_state`` using only
-the recorded ``ctrl``; every rendered keyframe's ``qpos`` is checked against
-the recorded ``qpos`` so an image can never show a state the episode did not
-reach. On macOS the default CGL backend works without ``MUJOCO_GL``; on a
+while *replaying* a trajectory, so an image can never show a state the episode
+did not reach:
+
+* HDF5 demos (``clean.hdf5``, ``failures.hdf5``) go through the shared
+  ``replay.replay_demo``: it restores ``states[0]``, executes only the stored
+  ``actions`` and checks the full integration state against ``states[t + 1]``
+  / ``final_state`` after every control step (|err| < 1e-12);
+* closed-loop student rollouts (not stored as demos) are replayed from their
+  ``initial_integration_state`` with only the recorded ``ctrl``, checking
+  ``qpos`` against the rollout's recorded ``qpos`` at every rendered frame.
+
+On macOS the default CGL backend works without ``MUJOCO_GL``; on a
 headless Linux box set ``MUJOCO_GL=egl`` (GPU) or ``MUJOCO_GL=osmesa`` (CPU).
 
 The report is Markdown plus PNG files, so it renders offline in any Markdown
@@ -25,8 +33,10 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from dataset import read_episode, read_manifest
+from dataset import STATE_SPEC, read_demo, read_meta
 from evaluate import wilson
+from replay import replay_demo
+from task import Task
 
 FRAME_WIDTH = 240
 FRAME_HEIGHT = 180
@@ -48,10 +58,16 @@ class Camera:
 
 @dataclass(frozen=True)
 class EpisodeRow:
-    """One mosaic row: a label and the trajectory arrays to replay."""
+    """One mosaic row: a label plus either an HDF5 demo or rollout arrays.
+
+    ``source = (hdf5_path, demo_name)`` replays a stored demo via
+    ``replay.replay_demo``; ``arrays`` (with ``ctrl``, ``qpos`` and
+    ``initial_integration_state``) replays a closed-loop rollout.
+    """
 
     label: str
-    arrays: Mapping[str, np.ndarray]
+    arrays: Mapping[str, np.ndarray] | None = None
+    source: tuple[Path, str] | None = None
 
 
 def keyframe_indices(controls: int, count: int) -> list[int]:
@@ -59,6 +75,65 @@ def keyframe_indices(controls: int, count: int) -> list[int]:
     if controls < 1 or count < 2:
         raise ValueError("need at least one control step and two keyframes")
     return sorted({int(round(i)) for i in np.linspace(0, controls, count)})
+
+
+def _free_camera(camera: Camera) -> Any:
+    vcam = mujoco.MjvCamera()
+    vcam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    vcam.lookat[:] = camera.lookat
+    vcam.distance = camera.distance
+    vcam.azimuth = camera.azimuth
+    vcam.elevation = camera.elevation
+    return vcam
+
+
+def _wanted(indices: Sequence[int], controls: int) -> list[int]:
+    wanted = sorted(set(int(i) for i in indices))
+    if not wanted or wanted[0] < 0 or wanted[-1] > controls:
+        raise ValueError(f"keyframe indices out of range [0, {controls}]: {wanted}")
+    return wanted
+
+
+def replay_demo_frames(
+    task: Task,
+    build_result: tuple[Any, Any, dict[str, Any]],
+    path: Path,
+    name: str,
+    indices: Sequence[int],
+    camera: Camera,
+    *,
+    meta: Mapping[str, Any] | None = None,
+    width: int = FRAME_WIDTH,
+    height: int = FRAME_HEIGHT,
+) -> list[np.ndarray]:
+    """Replay HDF5 demo ``name`` with ``replay.replay_demo`` and render state ``indices``.
+
+    Frames ``t < N`` are rendered from the replay's ``render`` callback (state
+    ``t``, before ``actions[t]``). Frame ``N`` is rendered from ``final_state``,
+    which the strict replay has just matched (|err| < 1e-12). Any
+    :class:`replay.ReplayError` propagates.
+    """
+    model = build_result[0]
+    demo = read_demo(path, name)
+    wanted = _wanted(indices, len(demo["actions"]))
+    vcam = _free_camera(camera)
+    frames: dict[int, np.ndarray] = {}
+    with mujoco.Renderer(model, height=height, width=width) as renderer:
+
+        def render(model_: Any, data: Any, step: int) -> None:
+            if step in wanted:
+                renderer.update_scene(data, camera=vcam)
+                frames[step] = renderer.render().copy()
+
+        meta = meta if meta is not None else read_meta(path)
+        replay_demo(task, build_result, demo, meta, render=render)
+        if len(demo["actions"]) in wanted:
+            data = mujoco.MjData(model)
+            mujoco.mj_setState(model, data, demo["final_state"], STATE_SPEC)
+            mujoco.mj_forward(model, data)
+            renderer.update_scene(data, camera=vcam)
+            frames[len(demo["actions"])] = renderer.render().copy()
+    return [frames[i] for i in wanted]
 
 
 def replay_frames(
@@ -72,23 +147,20 @@ def replay_frames(
     height: int = FRAME_HEIGHT,
     threshold: float = REPLAY_THRESHOLD,
 ) -> list[np.ndarray]:
-    """Replay ``arrays['ctrl']`` and render RGB frames at state ``indices``."""
+    """Replay rollout ``arrays['ctrl']`` and render RGB frames at state ``indices``.
+
+    For closed-loop rollouts that are not stored as HDF5 demos; each rendered
+    frame's ``qpos`` must match ``arrays['qpos']``.
+    """
     ctrl = np.asarray(arrays["ctrl"])
-    wanted = sorted(set(int(i) for i in indices))
-    if not wanted or wanted[0] < 0 or wanted[-1] > len(ctrl):
-        raise ValueError(f"keyframe indices out of range [0, {len(ctrl)}]: {wanted}")
-    recorded_qpos = arrays.get("qpos")
+    wanted = _wanted(indices, len(ctrl))
+    recorded_qpos = np.asarray(arrays["qpos"])
     data = mujoco.MjData(model)
     mujoco.mj_setState(
         model, data, arrays["initial_integration_state"], mujoco.mjtState.mjSTATE_INTEGRATION
     )
     mujoco.mj_forward(model, data)
-    vcam = mujoco.MjvCamera()
-    vcam.type = mujoco.mjtCamera.mjCAMERA_FREE
-    vcam.lookat[:] = camera.lookat
-    vcam.distance = camera.distance
-    vcam.azimuth = camera.azimuth
-    vcam.elevation = camera.elevation
+    vcam = _free_camera(camera)
     ratio = round(control_dt / model.opt.timestep)
     frames: dict[int, np.ndarray] = {}
     with mujoco.Renderer(model, height=height, width=width) as renderer:
@@ -100,12 +172,11 @@ def replay_frames(
                 mujoco.mj_forward(model, data)
             if index not in wanted:
                 continue
-            if recorded_qpos is not None:
-                error = float(np.max(np.abs(data.qpos - recorded_qpos[index])))
-                if error >= threshold:
-                    raise RuntimeError(
-                        f"replay diverged from recorded qpos at state {index}: {error:.3e}"
-                    )
+            error = float(np.max(np.abs(data.qpos - recorded_qpos[index])))
+            if not error < threshold:
+                raise RuntimeError(
+                    f"replay diverged from recorded qpos at state {index}: {error:.3e}"
+                )
             renderer.update_scene(data, camera=vcam)
             frames[index] = renderer.render().copy()
     return [frames[i] for i in wanted]
@@ -153,15 +224,26 @@ def stack_rows(rows: Sequence[Image.Image], title: str = "") -> Image.Image:
 
 
 def render_episode_row(
-    model: Any,
+    task: Task,
+    build_result: tuple[Any, Any, dict[str, Any]],
     row: EpisodeRow,
-    control_dt: float,
     camera: Camera,
     keyframes: int,
+    *,
+    meta: Mapping[str, Any] | None = None,
 ) -> Image.Image:
-    controls = len(row.arrays["ctrl"])
-    indices = keyframe_indices(controls, keyframes)
-    frames = replay_frames(model, row.arrays, control_dt, indices, camera)
+    """Render one labelled keyframe row for an HDF5 demo or a rollout."""
+    if (row.source is None) == (row.arrays is None):
+        raise ValueError("EpisodeRow needs exactly one of source or arrays")
+    control_dt = task.control_dt
+    if row.source is not None:
+        path, name = row.source
+        controls = int(read_demo(path, name)["num_samples"])
+        indices = keyframe_indices(controls, keyframes)
+        frames = replay_demo_frames(task, build_result, path, name, indices, camera, meta=meta)
+    else:
+        indices = keyframe_indices(len(row.arrays["ctrl"]), keyframes)
+        frames = replay_frames(build_result[0], row.arrays, control_dt, indices, camera)
     captions = [f"t={index * control_dt:.1f}s" for index in indices]
     return labelled_row(row.label, frames, captions)
 
@@ -278,7 +360,7 @@ def taxonomy_lines(
             lines.append(
                 f"| {row['category']} | "
                 + " | ".join(str(row["counts"][group]) for group in groups)
-                + f" | {row['total']} | see `student_evaluation.json` / `labels.json` | — |"
+                + f" | {row['total']} | see `student_evaluation.json` / `*.labels.json` | — |"
             )
             continue
         lines.append(
@@ -298,7 +380,8 @@ def write_image(image: Image.Image, path: Path) -> Path:
 
 
 # --------------------------------------------------------------------------
-# Driver for the closed-loop output layout (``clean/``, ``failures/``,
+# Driver for the closed-loop output layout (``clean.hdf5`` +
+# ``clean.labels.json``, ``failures.hdf5`` + ``failures.labels.json``,
 # ``results.json``, ``student_evaluation.json``) shared by the examples.
 # --------------------------------------------------------------------------
 
@@ -314,8 +397,8 @@ class ReportInputs:
 
     title: str
     output_dir: Path
-    model: Any
-    control_dt: float
+    task: Task
+    build_result: tuple[Any, Any, dict[str, Any]]
     camera: Camera
     rollout_student: Any
     keyframes: int = 6
@@ -327,9 +410,10 @@ def _read_json(path: Path) -> Any:
     return json.loads(Path(path).read_text())
 
 
-def _dataset_arrays(folder: Path, seed: int) -> dict[str, np.ndarray]:
-    entry = next(e for e in read_manifest(folder)["episodes"] if int(e["seed"]) == int(seed))
-    return read_episode(folder, entry)
+def _labels(path: Path) -> list[dict[str, Any]]:
+    """Judge labels sidecar of ``path`` (``clean.hdf5`` -> ``clean.labels.json``)."""
+    path = Path(path)
+    return _read_json(path.with_name(path.stem + ".labels.json"))["episodes"]
 
 
 def headline_numbers(output_dir: Path) -> dict[str, Any]:
@@ -372,12 +456,13 @@ def _student_failures(output_dir: Path) -> tuple[list[dict[str, Any]], list[str]
 
 
 def _injected_failures(output_dir: Path) -> tuple[list[dict[str, Any]], list[str]]:
-    labels = _read_json(Path(output_dir) / "failures" / "labels.json")["episodes"]
+    labels = _labels(Path(output_dir) / "failures.hdf5")
     groups = list(dict.fromkeys(label["failure_type"] for label in labels))
     records = [
         {
             "category": f"{label['failure_type']}: {failure_key(label['conditions'])}",
             "group": label["failure_type"],
+            "demo": str(label["demo"]),
             "seed": int(label["seed"]),
         }
         for label in labels
@@ -415,7 +500,9 @@ def _student_ref_text(ref: Mapping[str, Any]) -> str:
 
 
 def _render(inputs: ReportInputs, row: EpisodeRow) -> Image.Image:
-    return render_episode_row(inputs.model, row, inputs.control_dt, inputs.camera, inputs.keyframes)
+    return render_episode_row(
+        inputs.task, inputs.build_result, row, inputs.camera, inputs.keyframes
+    )
 
 
 def _student_label(ref: Mapping[str, Any], verdict: str) -> str:
@@ -428,27 +515,26 @@ def _student_label(ref: Mapping[str, Any], verdict: str) -> str:
 def _mosaic_rows(
     inputs: ReportInputs, student_taxonomy: Sequence[Mapping[str, Any]]
 ) -> list[EpisodeRow]:
-    out = Path(inputs.output_dir)
-    clean_seeds = [int(e["seed"]) for e in _read_json(out / "clean" / "manifest.json")["episodes"]]
-    clean_labels = {
-        int(label["seed"]): label
-        for label in _read_json(out / "clean" / "labels.json")["episodes"]
-    }
+    clean = Path(inputs.output_dir) / "clean.hdf5"
+    clean_labels = {str(label["demo"]): label for label in _labels(clean)}
     rows = []
-    for seed in clean_seeds[: inputs.demo_rows]:
-        verdict = "SUCCESS" if clean_labels[seed]["success"] else "FAIL"
+    for entry in read_meta(clean)["episodes"][: inputs.demo_rows]:
+        label = clean_labels[entry["demo"]]
+        if int(label["seed"]) != int(entry["seed"]):
+            raise ValueError(f"clean.labels.json seed mismatch for {entry['demo']}")
+        verdict = "SUCCESS" if label["success"] else "FAIL"
         rows.append(
             EpisodeRow(
-                f"expert demo\nclean seed {seed}\njudge: {verdict}",
-                _dataset_arrays(out / "clean", seed),
+                f"expert demo\nclean seed {entry['seed']}\njudge: {verdict}",
+                source=(clean, entry["demo"]),
             )
         )
-    success_ref = _first_student_success(out, "clean")
+    success_ref = _first_student_success(inputs.output_dir, "clean")
     if success_ref is not None:
         rows.append(
             EpisodeRow(
                 _student_label(success_ref, "SUCCESS"),
-                _student_arrays(inputs, success_ref, True),
+                arrays=_student_arrays(inputs, success_ref, True),
             )
         )
     if student_taxonomy:
@@ -456,7 +542,7 @@ def _mosaic_rows(
         rows.append(
             EpisodeRow(
                 _student_label(ref, "FAIL"),
-                _student_arrays(inputs, ref, False),
+                arrays=_student_arrays(inputs, ref, False),
             )
         )
     return rows
@@ -467,15 +553,14 @@ def _taxonomy_images(
     taxonomy: Sequence[dict[str, Any]],
     prefix: str,
     image_dir: Path,
-    arrays_for: Any,
-    label_for: Any,
+    row_for: Any,
 ) -> None:
     for row in taxonomy:
         example = row["example"]
         if example is None:
             continue
         name = f"{prefix}_{slug(row['category'])}.png"
-        image = _render(inputs, EpisodeRow(label_for(example), arrays_for(example)))
+        image = _render(inputs, row_for(example))
         write_image(image, image_dir / name)
         example["image"] = name
 
@@ -493,8 +578,11 @@ def _report_markdown(
         "",
         "Generated by `batch_report.py` from the closed-loop outputs in this folder. "
         "Every keyframe is rendered with MuJoCo offscreen rendering while replaying the "
-        "trajectory from its initial integration state with only the recorded `ctrl`; "
-        "rendered `qpos` is checked against the recorded `qpos` (|err| < 1e-12). "
+        "trajectory with only the recorded actions: HDF5 demos go through `replay.py` "
+        "(full integration state checked against the recorded `states` after every "
+        "control step, |err| < 1e-12); student rollouts are replayed from their initial "
+        "integration state with rendered `qpos` checked against the rollout `qpos` "
+        "(|err| < 1e-12). "
         "Student keyframes come from re-running the locked checkpoint and re-scoring "
         "with the frozen judge; the verdict must match `student_evaluation.json`.",
         "",
@@ -512,7 +600,7 @@ def _report_markdown(
         "## Failure taxonomy",
         "",
         "Category = the set of frozen-judge conditions that failed, taken from the judge's "
-        "own verdict (prefixed by the injected failure type for `failures/`). Example = first "
+        "own verdict (prefixed by the injected failure type for `failures.hdf5`). Example = first "
         f"failing episode of that category; only the {inputs.max_categories} largest categories "
         "get an example, the rest are summed in `other`.",
         "",
@@ -523,7 +611,7 @@ def _report_markdown(
             image_dir_name,
         ),
         *taxonomy_lines(
-            "Injected expert failures in `failures/` (count per failure type)",
+            "Injected expert failures in `failures.hdf5` (count per failure type)",
             injected[0],
             injected[1],
             image_dir_name,
@@ -557,20 +645,25 @@ def build_batch_report(inputs: ReportInputs) -> Path:
         student_tax,
         "student",
         image_dir,
-        lambda ex: _student_arrays(inputs, ex, False),
-        lambda ex: f"student {ex['dataset']}\ntrain {ex['training_seed']}\nseed {ex['seed']}",
+        lambda ex: EpisodeRow(
+            f"student {ex['dataset']}\ntrain {ex['training_seed']}\nseed {ex['seed']}",
+            arrays=_student_arrays(inputs, ex, False),
+        ),
     )
     for row in (r for r in injected_tax if r["example"] is not None):
         row["example"]["ref"] = (
-            f"`failures/` seed {row['example']['seed']} ({row['example']['group']})"
+            f"`failures.hdf5` {row['example']['demo']}, seed {row['example']['seed']} "
+            f"({row['example']['group']})"
         )
     _taxonomy_images(
         inputs,
         injected_tax,
         "injected",
         image_dir,
-        lambda ex: _dataset_arrays(out / "failures", ex["seed"]),
-        lambda ex: f"injected {ex['group']}\nseed {ex['seed']}",
+        lambda ex: EpisodeRow(
+            f"injected {ex['group']}\nseed {ex['seed']}",
+            source=(out / "failures.hdf5", ex["demo"]),
+        ),
     )
 
     path = out / "batch_report.md"

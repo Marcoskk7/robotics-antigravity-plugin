@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -11,7 +10,9 @@ import numpy as np
 import torch
 from torch import nn
 
-from dataset import read_episode
+from dataset import ACTION_LABELS, list_demos, read_meta
+from replay import replay_file
+from task import Task
 
 BASE_SETTINGS: dict[str, Any] = {
     "hidden_sizes": [128, 128, 128],
@@ -79,18 +80,28 @@ def build_student(obs_dim: int, act_dim: int, settings: Mapping[str, Any]) -> St
 
 
 def load_dataset(
-    folder: Path,
+    path: Path,
     obs_fn: Callable[[dict[str, np.ndarray], Mapping[str, Any]], np.ndarray],
     act_fn: Callable[[dict[str, np.ndarray], Mapping[str, Any]], np.ndarray],
     *,
+    task: Task,
+    build_result: tuple[Any, Any, dict[str, Any]],
+    filter_key: str | None = None,
+    action_label: str | None = None,
     expected_episodes: int | None = None,
     allowed_seeds: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-    """Concatenate observations/actions produced by the task's two callbacks."""
-    folder = Path(folder)
-    manifest = json.loads((folder / "manifest.json").read_text())
-    episodes = manifest["episodes"]
-    seeds = [entry["seed"] for entry in episodes]
+    """Replay each demo of an HDF5 dataset and concatenate ``obs_fn``/``act_fn``.
+
+    ``filter_key`` restricts to ``mask/<filter_key>``; ``action_label`` swaps
+    ``arrays["ctrl"]`` for ``action_labels/<action_label>`` before ``act_fn``
+    (the replay itself always executes the stored actions).
+    """
+    path = Path(path)
+    meta = read_meta(path)
+    names = list_demos(path, filter_key)
+    by_name = {entry["demo"]: entry for entry in meta["episodes"]}
+    seeds = [int(by_name[name]["seed"]) for name in names]
     if expected_episodes is not None and (
         len(seeds) != expected_episodes or len(set(seeds)) != expected_episodes
     ):
@@ -99,11 +110,14 @@ def load_dataset(
         raise ValueError("dataset contains seeds outside the allowed training seeds")
     observations: list[np.ndarray] = []
     actions: list[np.ndarray] = []
-    for entry in episodes:
-        arrays = read_episode(folder, entry)
-        observations.append(np.asarray(obs_fn(arrays, manifest)))
-        actions.append(np.asarray(act_fn(arrays, manifest)))
-    return np.concatenate(observations), np.concatenate(actions), manifest
+    for name in names:
+        arrays, _, demo = replay_file(task, build_result, path, name, meta)
+        observations.append(np.asarray(obs_fn(arrays, meta)))
+        if action_label is not None:
+            arrays = dict(arrays, ctrl=demo[ACTION_LABELS][action_label])
+        actions.append(np.asarray(act_fn(arrays, meta)))
+    meta = dict(meta, filter_key=filter_key, action_label=action_label, selected_demos=names)
+    return np.concatenate(observations), np.concatenate(actions), meta
 
 
 def normalize(

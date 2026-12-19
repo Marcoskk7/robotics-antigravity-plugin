@@ -1,11 +1,14 @@
-"""Tests for ``batch_report.py`` with real MuJoCo offscreen rendering (no renderer mocks)."""
+"""Tests for ``batch_report.py`` on HDF5 datasets of the toy pendulum task.
+
+Uses real MuJoCo offscreen rendering and real replay (no renderer mocks).
+"""
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
 
-import mujoco
+import h5py
 import numpy as np
 import pytest
 from PIL import Image
@@ -24,96 +27,55 @@ from batch_report import (
     keyframe_indices,
     rate_with_ci,
     render_episode_row,
+    replay_demo_frames,
     replay_frames,
 )
 from collect import collect_dataset
-from dataset import read_episode, read_manifest, write_json
-from episode import model_hash
+from dataset import list_demos, read_meta, write_json
 from evaluate import rollout
-from task import ExpertStep, Task
+from replay import ReplayError, replay_file
+from test_flywheel import TOY_TASK
 
-TOY_XML = """
-<mujoco>
-  <option timestep="0.01"/>
-  <visual><global offwidth="320" offheight="240"/></visual>
-  <worldbody>
-    <light pos="0 -1 2" dir="0 0.5 -1"/>
-    <geom name="floor" type="plane" size="1 1 0.1" rgba="0.8 0.8 0.8 1"/>
-    <body name="arm" pos="0 0 0.6">
-      <joint name="hinge" type="hinge" axis="0 1 0" damping="0.05"/>
-      <geom name="arm_geom" type="capsule" size="0.04 0.2" pos="0 0 -0.2" rgba="0.9 0.2 0.1 1"/>
-    </body>
-  </worldbody>
-  <actuator><motor name="motor" joint="hinge" gear="1" ctrlrange="-2 2"/></actuator>
-</mujoco>
-"""
-CAMERA = Camera(lookat=(0.0, 0.0, 0.4), distance=1.4, azimuth=90.0, elevation=-10.0)
-STEPS = 12
-
-
-def _build():
-    model = mujoco.MjModel.from_xml_string(TOY_XML)
-    return model, None, {}, model_hash(model)
-
-
-def _initialize(model, robot, properties, seed):
-    data = mujoco.MjData(model)
-    data.qpos[0] = np.random.default_rng(seed).uniform(-0.2, 0.2)
-    mujoco.mj_forward(model, data)
-    return data, {"start_q": float(data.qpos[0])}
-
-
-def _expert(model, data, robot, properties, scene):
-    for _ in range(STEPS):
-        yield ExpertStep(name="swing", ctrl=np.array([2.0]))
-
-
-def _state(model, data, robot):
-    return {"qpos": data.qpos.copy(), "qvel": data.qvel.copy()}
-
-
-TASK = Task(
-    name="toy",
-    control_dt=0.05,
-    build=_build,
-    initialize=_initialize,
-    expert=_expert,
-    state=_state,
-)
+CAMERA = Camera(lookat=(0.0, 0.0, 0.8), distance=1.4, azimuth=90.0, elevation=-10.0)
+STUDENT_STEPS = 12
 
 
 def _swung(arrays) -> bool:
-    return abs(float(arrays["qpos"][-1][0])) > 0.5
+    """Toy 'judge': the pendulum ends at a larger angle than it started."""
+    return float(arrays["qpos"][-1][0]) > float(arrays["qpos"][0][0])
+
+
+def _label(build, path: Path, name: str, **extra):
+    arrays, _, demo = replay_file(TOY_TASK, build, path, name)
+    ok = _swung(arrays)
+    return {
+        "demo": name,
+        "seed": int(demo["ep_meta"]["seed"]),
+        "success": ok,
+        "conditions": {"swung": ok, "still": True},
+        **extra,
+    }
 
 
 @pytest.fixture(scope="module")
 def run_dir(tmp_path_factory):
-    """A tiny closed-loop output folder in the layout ``build_batch_report`` reads."""
+    """A tiny closed-loop output folder in the HDF5 layout ``build_batch_report`` reads."""
     out = tmp_path_factory.mktemp("run")
-    build = TASK.build()
-    manifest = collect_dataset(TASK, [0, 1, 2], out / "clean", build_result=build)
-    labels = []
-    for entry in manifest["episodes"]:
-        arrays = read_episode(out / "clean", entry)
-        ok = _swung(arrays)
-        labels.append(
-            {"seed": entry["seed"], "success": ok, "conditions": {"swung": ok, "still": True}}
-        )
-    write_json(out / "clean" / "labels.json", {"episodes": labels})
-    collect_dataset(TASK, [5], out / "failures", build_result=build)
-    write_json(
-        out / "failures" / "labels.json",
-        {
-            "episodes": [
-                {
-                    "seed": 5,
-                    "success": False,
-                    "failure_type": "weak",
-                    "conditions": {"swung": False, "still": True},
-                }
-            ]
-        },
-    )
+    build = TOY_TASK.build()
+    clean = out / "clean.hdf5"
+    collect_dataset(TOY_TASK, [0, 1, 2], clean, build_result=build)
+    labels = [_label(build, clean, name) for name in list_demos(clean)]
+    write_json(out / "clean.labels.json", {"dataset": "clean.hdf5", "episodes": labels})
+
+    failures = out / "failures.hdf5"
+    collect_dataset(TOY_TASK, [5], failures, build_result=build)
+    failure = {
+        **_label(build, failures, "demo_0", failure_type="weak"),
+        "success": False,
+        "conditions": {"swung": False, "still": True},
+    }
+    write_json(out / "failures.labels.json", {"dataset": "failures.hdf5", "episodes": [failure]})
+
     episodes = {
         "clean": [(100, True), (101, True)],
         "noisy": [(100, False), (101, True)],
@@ -156,11 +118,25 @@ def run_dir(tmp_path_factory):
 
 def _toy_student(build):
     def run(dataset, training_seed, seed):
-        torque = 2.0 if dataset == "clean" or seed != 100 else 0.0
-        arrays, _ = rollout(TASK, lambda *args: np.array([torque]), seed, STEPS, build_result=build)
+        torque = 1.0 if dataset == "clean" or seed != 100 else -1.0
+        arrays, _ = rollout(
+            TOY_TASK, lambda *args: np.array([torque]), seed, STUDENT_STEPS, build_result=build
+        )
         return arrays, _swung(arrays)
 
     return run
+
+
+def _inputs(out, build, rollout_student):
+    return ReportInputs(
+        title="toy",
+        output_dir=out,
+        task=TOY_TASK,
+        build_result=build,
+        camera=CAMERA,
+        rollout_student=rollout_student,
+        keyframes=3,
+    )
 
 
 def test_keyframe_indices_cover_first_and_last():
@@ -169,35 +145,53 @@ def test_keyframe_indices_cover_first_and_last():
         keyframe_indices(0, 4)
 
 
-def test_replay_frames_render_real_pixels_that_change_over_time(run_dir):
-    out, (model, *_) = run_dir
-    entry = read_manifest(out / "clean")["episodes"][0]
-    arrays = read_episode(out / "clean", entry)
-    frames = replay_frames(
-        model, arrays, TASK.control_dt, [0, STEPS], CAMERA, width=160, height=120
+def test_replay_demo_frames_render_real_pixels_that_change_over_time(run_dir):
+    out, build = run_dir
+    clean = out / "clean.hdf5"
+    steps = read_meta(clean)["episodes"][0]["num_samples"]
+    frames = replay_demo_frames(
+        TOY_TASK, build, clean, "demo_0", [0, steps], CAMERA, width=160, height=120
     )
     assert [f.shape for f in frames] == [(120, 160, 3)] * 2
     assert all(f.dtype == np.uint8 and f.std() > 5 for f in frames)
-    assert np.abs(frames[0].astype(int) - frames[1].astype(int)).mean() > 0.5
-
-
-def test_replay_frames_reject_diverged_trajectory(run_dir):
-    out, (model, *_) = run_dir
-    entry = read_manifest(out / "clean")["episodes"][0]
-    arrays = dict(read_episode(out / "clean", entry))
-    arrays["ctrl"] = np.zeros_like(arrays["ctrl"])
-    with pytest.raises(RuntimeError, match="diverged"):
-        replay_frames(model, arrays, TASK.control_dt, [STEPS], CAMERA)
+    # The toy demo is only 4-6 steps long: the swing is small but the pixels change.
+    assert not np.array_equal(frames[0], frames[1])
+    # Different seeds start at different angles: the first frames differ clearly.
+    other = replay_demo_frames(TOY_TASK, build, clean, "demo_2", [0], CAMERA, width=160, height=120)
+    assert np.abs(frames[0].astype(int) - other[0].astype(int)).mean() > 0.5
     with pytest.raises(ValueError, match="out of range"):
-        replay_frames(model, arrays, TASK.control_dt, [STEPS + 1], CAMERA)
+        replay_demo_frames(TOY_TASK, build, clean, "demo_0", [steps + 1], CAMERA)
+
+
+def test_replay_demo_frames_reject_tampered_states(run_dir, tmp_path):
+    out, build = run_dir
+    tampered = tmp_path / "clean.hdf5"
+    tampered.write_bytes((out / "clean.hdf5").read_bytes())
+    with h5py.File(tampered, "r+") as file:
+        file["data/demo_0/states"][2, 1] += 1e-6
+    with pytest.raises(ReplayError, match="state_error_exceeds_threshold"):
+        replay_demo_frames(TOY_TASK, build, tampered, "demo_0", [0], CAMERA)
+
+
+def test_replay_frames_reject_diverged_rollout(run_dir):
+    _, build = run_dir
+    arrays, _ = _toy_student(build)("clean", 17, 101)
+    frames = replay_frames(build[0], arrays, TOY_TASK.control_dt, [0, STUDENT_STEPS], CAMERA)
+    assert len(frames) == 2
+    diverged = {**arrays, "ctrl": np.zeros_like(arrays["ctrl"])}
+    with pytest.raises(RuntimeError, match="diverged"):
+        replay_frames(build[0], diverged, TOY_TASK.control_dt, [STUDENT_STEPS], CAMERA)
+    with pytest.raises(ValueError, match="out of range"):
+        replay_frames(build[0], arrays, TOY_TASK.control_dt, [STUDENT_STEPS + 1], CAMERA)
 
 
 def test_render_episode_row_dimensions(run_dir):
-    out, (model, *_) = run_dir
-    entry = read_manifest(out / "clean")["episodes"][1]
-    row = EpisodeRow("demo", read_episode(out / "clean", entry))
-    image = render_episode_row(model, row, TASK.control_dt, CAMERA, keyframes=3)
+    out, build = run_dir
+    row = EpisodeRow("demo", source=(out / "clean.hdf5", "demo_1"))
+    image = render_episode_row(TOY_TASK, build, row, CAMERA, keyframes=3)
     assert image.width > 3 * 240 and image.height > 180
+    with pytest.raises(ValueError, match="exactly one"):
+        render_episode_row(TOY_TASK, build, EpisodeRow("empty"), CAMERA, keyframes=3)
 
 
 def test_rate_with_ci_and_failure_taxonomy():
@@ -230,17 +224,7 @@ def test_headline_numbers(run_dir):
 
 def test_build_batch_report_end_to_end(run_dir):
     out, build = run_dir
-    path = build_batch_report(
-        ReportInputs(
-            title="toy",
-            output_dir=out,
-            model=build[0],
-            control_dt=TASK.control_dt,
-            camera=CAMERA,
-            rollout_student=_toy_student(build),
-            keyframes=3,
-        )
-    )
+    path = build_batch_report(_inputs(out, build, _toy_student(build)))
     text = path.read_text()
     for needle in (
         "expert success rate",
@@ -250,6 +234,7 @@ def test_build_batch_report_end_to_end(run_dir):
         "batch_report/mosaic.png",
         "| `swung` | 0 | 1 | 1 |",
         "weak: swung",
+        "`failures.hdf5` demo_0, seed 5 (weak)",
     ):
         assert needle in text, needle
     mosaic = Image.open(out / "batch_report" / "mosaic.png")
@@ -267,14 +252,4 @@ def test_build_batch_report_rejects_mismatched_student_verdict(run_dir):
         return arrays, not ok
 
     with pytest.raises(RuntimeError, match="differs"):
-        build_batch_report(
-            ReportInputs(
-                title="toy",
-                output_dir=out,
-                model=build[0],
-                control_dt=TASK.control_dt,
-                camera=CAMERA,
-                rollout_student=wrong,
-                keyframes=3,
-            )
-        )
+        build_batch_report(_inputs(out, build, wrong))
