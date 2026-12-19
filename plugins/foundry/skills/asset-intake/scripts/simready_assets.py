@@ -147,10 +147,17 @@ def _open_stage(path: Path):
 def _find_mesh(stage):
     from pxr import Usd, UsdGeom
 
-    for prim in stage.Traverse(Usd.TraverseInstanceProxies()):
-        if prim.IsA(UsdGeom.Mesh) and prim.IsActive():
-            return prim
-    raise RuntimeError("no active UsdGeom.Mesh found")
+    meshes = [
+        prim
+        for prim in stage.Traverse(Usd.TraverseInstanceProxies())
+        if prim.IsA(UsdGeom.Mesh) and prim.IsActive()
+    ]
+    if not meshes:
+        raise RuntimeError("no active UsdGeom.Mesh found")
+    if len(meshes) > 1:
+        paths = ", ".join(str(prim.GetPath()) for prim in meshes)
+        raise RuntimeError(f"multi-mesh assets are not supported ({len(meshes)} meshes: {paths})")
+    return meshes[0]
 
 
 def _resolve_asset_path(stage, prim, shader_input, search_root: Path) -> Path:
@@ -188,7 +195,8 @@ def _extract_uv_mesh(mesh_prim):
     xform = np.array(
         UsdGeom.Xformable(mesh_prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
     )
-    points_world = points @ xform[:3, :3].T + xform[:3, 3]
+    # Gf matrices are row-vector: p_world = p @ M[:3, :3] + M[3, :3].
+    points_world = points @ xform[:3, :3] + xform[3, :3]
 
     used_vertices, used_uvs, faces_v, faces_uv = [], [], [], []
     vmap, uvmap = {}, {}
@@ -272,7 +280,11 @@ def convert_simready_to_mjcf(
     from pxr import Usd, UsdGeom, UsdPhysics, UsdShade
 
     usd_root, out_dir = Path(usd_root), Path(out_dir)
-    roots = json.loads((usd_root / ".metadata/com.nvidia.simready.root_usds.json").read_text())
+    roots_rel = Path(".metadata/com.nvidia.simready.root_usds.json")
+    # Accept the package root or its ``simready_usd`` subdirectory.
+    if not (usd_root / roots_rel).exists() and (usd_root.parent / roots_rel).exists():
+        usd_root = usd_root.parent
+    roots = json.loads((usd_root / roots_rel).read_text())
     stage = _open_stage(usd_root / roots["entries"][0])
     root = stage.GetDefaultPrim()
     model_name = model_name or body_name or asset or usd_root.name
@@ -341,7 +353,8 @@ def convert_simready_to_mjcf(
             arr = np.clip(orm[..., channel] * 255.0, 0, 255).astype(np.uint8)
             Image.fromarray(np.repeat(arr[..., None], 3, axis=2)).save(tex_dir / f"{body_name}_{role}.png")
 
-    # Physics metadata (body-level PhysicsMassAPI)
+    # Physics metadata: body-level PhysicsMassAPI, else the mesh-level one
+    # (many SimReady packages author mass only on the mesh prim).
     body_prim = mesh_prim
     parent = mesh_prim.GetParent()
     while parent and parent.IsValid():
@@ -349,14 +362,25 @@ def convert_simready_to_mjcf(
             body_prim = parent
             break
         parent = parent.GetParent()
-    mass_api = UsdPhysics.MassAPI(body_prim)
+    mass_prim = next(
+        (p for p in (body_prim, mesh_prim) if UsdPhysics.MassAPI(p).GetMassAttr().HasAuthoredValue()),
+        None,
+    )
+    if mass_prim is None:
+        raise ValueError(f"no authored physics:mass on {body_prim.GetPath()} or {mesh_prim.GetPath()}")
+    mass_api = UsdPhysics.MassAPI(mass_prim)
     mass = float(mass_api.GetMassAttr().Get()) * kg
-    body_matrix = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(body_prim))
+    body_matrix = np.asarray(UsdGeom.XformCache().GetLocalToWorldTransform(mass_prim))
     com_local = np.asarray(mass_api.GetCenterOfMassAttr().Get(), dtype=float)
     com = (com_local @ body_matrix[:3, :3] + body_matrix[3, :3]) * scale - center
     inertia = np.asarray(mass_api.GetDiagonalInertiaAttr().Get(), dtype=float) * kg * scale**2
     axes = mass_api.GetPrincipalAxesAttr().Get()
     quat = [float(axes.GetReal()), *map(float, axes.GetImaginary())]
+    # <inertial diaginertia> assumes principal axes aligned with the body frame.
+    if not np.allclose(np.abs(quat), [1, 0, 0, 0], atol=1e-6) or not np.allclose(
+        body_matrix[:3, :3], np.eye(3), atol=1e-6
+    ):
+        raise ValueError(f"rotated principal axes on {mass_prim.GetPath()} are not supported")
     radius = float(np.linalg.norm(verts - com, axis=1).max())
 
     friction_static = friction_dynamic = restitution = density_usd = None
@@ -443,6 +467,7 @@ def convert_simready_to_mjcf(
         "revision": revision,
         "rigid_body_prim": str(body_prim.GetPath()),
         "mesh_prim": str(mesh_prim.GetPath()),
+        "mass_source_prim": str(mass_prim.GetPath()),
         "mass_kg": mass,
         "inertia_kg_m2": inertia.tolist(),
         "com_m": com.tolist(),

@@ -47,7 +47,7 @@ python scripts/simready_assets.py fetch --asset food_beverage_can_c01 \
 
 # 2. convert the fetched USD package to a self-contained MJCF bundle
 python scripts/simready_assets.py convert \
-  ~/.cache/foundry/assets/simready/food_beverage_can_c01/simready_usd \
+  ~/.cache/foundry/assets/simready/food_beverage_can_c01 \
   ~/.cache/foundry/assets/simready/food_beverage_can_c01_mjcf \
   --body-name can --freejoint --model-name simready_c01
 ```
@@ -57,22 +57,25 @@ Or in Python:
 ```python
 from simready_assets import fetch_simready_asset, convert_simready_to_mjcf
 folder, info = fetch_simready_asset("food_beverage_can_c01")
-report = convert_simready_to_mjcf(folder / "simready_usd", out_dir,
+report = convert_simready_to_mjcf(folder, out_dir,
                                    body_name="can", freejoint=True,
                                    asset="food_beverage_can_c01", revision=info["revision"])
 ```
 
-What the converter does (single rigid body + single active mesh only; anything
-else raises):
+Pass the package root (the folder holding `.metadata/`); the `simready_usd`
+subdirectory is also accepted. What the converter does (single rigid body +
+single active mesh only; anything else raises — multi-part assets such as a
+bottle with a separate cap list their meshes in the error):
 
 - selects the `MuJoCo=Enabled` / `PhysX=Disabled` / `Newton=Disabled` variants;
 - triangulates polygons preserving per-corner UVs (handles indexed faceVarying
   `st`);
 - writes `model.xml`, `meshes/<body>_visual.obj` (with UVs/normals) and
   `meshes/<body>_collision.obj` (convex hull), plus PBR `textures/`;
-- reads mass/CoM/inertia from the **body-level** `PhysicsMassAPI` (mesh-level
-  mass metadata in SimReady can disagree — it is reported, not used) and
-  writes an exact `<inertial>` so the shell mass is preserved;
+- reads mass/CoM/inertia from the **body-level** `PhysicsMassAPI`, falling
+  back to the mesh-level one when the body has no authored mass (common in
+  SimReady); `properties.json` records the prim used as `mass_source_prim`.
+  Writes an exact `<inertial>` so the shell mass is preserved;
 - maps albedo/normal/ORM textures to MuJoCo material layers (ORM split into
   grayscale roughness/metallic/occlusion PNGs; scalar factors set to 1.0);
 - optional `--freejoint` adds `<freejoint name="<body>_free"/>` for a movable
@@ -80,8 +83,9 @@ else raises):
 - writes `properties.json` (mass, inertia, bbox, watertight, density, …) and
   `conversion_meta.json` (mjc metadata, USD friction, source prims, …).
 
-Dependencies: `usd-core`, `trimesh`, `Pillow`, `numpy`, `mujoco` (e.g.
-`uv run --with usd-core --with trimesh --with Pillow --with numpy --with mujoco`).
+Dependencies: `usd-core`, `trimesh`, `scipy` (convex hull), `Pillow`, `numpy`,
+`mujoco` (e.g. `uv run --with usd-core --with trimesh --with scipy --with Pillow
+--with numpy --with mujoco`). Offline tests: `pytest scripts/test_simready_assets.py`.
 
 ## Physical gate
 

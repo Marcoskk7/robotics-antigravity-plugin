@@ -60,6 +60,7 @@ task needs Robosuite / SimReady assets.
 | `references/robomimic-export.md` | robomimic observation export and differences from `dataset_states_to_obs.py` |
 | `references/predicates.md` | Predicate contracts, available state fields, and review notes |
 | `references/examples/airbot_door/`, `references/examples/airbot_can/` | Worked example tasks (closed-loop runners), seeds, and frozen judges |
+| `references/examples/airbot_allegro_can/` | Trimmed hooks-only example: AIRBOT Play + Allegro v3 right hand can pick-and-place, reuses the frozen `airbot_can` judge |
 
 ## Typical pipeline
 
