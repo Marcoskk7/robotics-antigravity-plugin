@@ -43,14 +43,6 @@ _STATE_SEGMENTS = (
 )
 
 
-def write_json(path: Path, value: Mapping[str, Any]) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    )
-
-
 def _dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=False)
 
@@ -82,6 +74,10 @@ def _demo_index(name: str) -> int:
     return int(name[5:])
 
 
+def _sorted_demos(data: h5py.Group) -> list[str]:
+    return sorted(data.keys(), key=_demo_index)
+
+
 def create_file(
     path: Path,
     *,
@@ -100,6 +96,14 @@ def create_file(
     data.attrs["foundry_meta"] = _dumps(meta)
     data.attrs["foundry_variants"] = _dumps(dict(variants or {}))
     return file
+
+
+def write_json(path: Path, value: Mapping[str, Any]) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    )
 
 
 def write_demo(
@@ -134,6 +138,29 @@ def write_demo(
     file["data"].attrs["total"] = int(file["data"].attrs["total"]) + int(len(actions))
 
 
+def write_action_label(path: Path, name: str, key: str, value: np.ndarray) -> None:
+    with h5py.File(path, "r+") as file:
+        group = file["data"][name]
+        labels = group.require_group(ACTION_LABELS)
+        if key in labels:
+            raise ValueError(f"{name}: action label {key!r} already exists")
+        value = np.asarray(value, dtype=np.float64)
+        if value.shape != group["actions"].shape:
+            raise ValueError(f"{name}: action label shape {value.shape} != actions")
+        labels.create_dataset(key, data=value, **_COMPRESSION)
+
+
+def write_filter_key(path: Path, key: str, names: Sequence[str]) -> None:
+    with h5py.File(path, "r+") as file:
+        unknown = set(names) - set(file["data"].keys())
+        if unknown:
+            raise ValueError(f"filter key {key!r} names unknown demos: {sorted(unknown)[:5]}")
+        mask = file.require_group("mask")
+        if key in mask:
+            raise ValueError(f"filter key already exists: mask/{key}")
+        mask.create_dataset(key, data=np.array(list(names), dtype="S"))
+
+
 def read_meta(path: Path) -> dict[str, Any]:
     """Dataset-level metadata plus one ``episodes`` entry per demo (file order)."""
     with h5py.File(path, "r") as file:
@@ -158,23 +185,6 @@ def read_meta(path: Path) -> dict[str, Any]:
         }
 
 
-def _sorted_demos(data: h5py.Group) -> list[str]:
-    return sorted(data.keys(), key=_demo_index)
-
-
-def list_demos(path: Path, filter_key: str | None = None) -> list[str]:
-    """Demo names sorted by index; restricted to ``mask/<filter_key>`` if given."""
-    with h5py.File(path, "r") as file:
-        names = _sorted_demos(file["data"])
-        if filter_key is None:
-            return names
-        selected = {item.decode() for item in file[f"mask/{filter_key}"][()]}
-    unknown = selected - set(names)
-    if unknown:
-        raise ValueError(f"mask/{filter_key} names unknown demos: {sorted(unknown)[:5]}")
-    return [name for name in names if name in selected]
-
-
 def read_demo(path: Path, name: str) -> dict[str, Any]:
     with h5py.File(path, "r") as file:
         group = file["data"][name]
@@ -195,32 +205,22 @@ def read_demo(path: Path, name: str) -> dict[str, Any]:
     return demo
 
 
-def write_action_label(path: Path, name: str, key: str, value: np.ndarray) -> None:
-    with h5py.File(path, "r+") as file:
-        group = file["data"][name]
-        labels = group.require_group(ACTION_LABELS)
-        if key in labels:
-            raise ValueError(f"{name}: action label {key!r} already exists")
-        value = np.asarray(value, dtype=np.float64)
-        if value.shape != group["actions"].shape:
-            raise ValueError(f"{name}: action label shape {value.shape} != actions")
-        labels.create_dataset(key, data=value, **_COMPRESSION)
-
-
-def write_filter_key(path: Path, key: str, names: Sequence[str]) -> None:
-    with h5py.File(path, "r+") as file:
-        unknown = set(names) - set(file["data"].keys())
-        if unknown:
-            raise ValueError(f"filter key {key!r} names unknown demos: {sorted(unknown)[:5]}")
-        mask = file.require_group("mask")
-        if key in mask:
-            raise ValueError(f"filter key already exists: mask/{key}")
-        mask.create_dataset(key, data=np.array(list(names), dtype="S"))
-
-
 def read_filter_key(path: Path, key: str) -> list[str]:
     with h5py.File(path, "r") as file:
         return [item.decode() for item in file[f"mask/{key}"][()]]
+
+
+def list_demos(path: Path, filter_key: str | None = None) -> list[str]:
+    """Demo names sorted by index; restricted to ``mask/<filter_key>`` if given."""
+    with h5py.File(path, "r") as file:
+        names = _sorted_demos(file["data"])
+        if filter_key is None:
+            return names
+        selected = {item.decode() for item in file[f"mask/{filter_key}"][()]}
+    unknown = selected - set(names)
+    if unknown:
+        raise ValueError(f"mask/{filter_key} names unknown demos: {sorted(unknown)[:5]}")
+    return [name for name in names if name in selected]
 
 
 def update_variants(path: Path, key: str, value: Mapping[str, Any]) -> None:
