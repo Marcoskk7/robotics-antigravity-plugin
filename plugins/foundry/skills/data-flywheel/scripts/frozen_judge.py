@@ -48,6 +48,7 @@ def load_frozen_judge(
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load judge module from {judge_dir / name}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     raw = module.judge
 

@@ -54,6 +54,7 @@ task needs Robosuite / SimReady assets.
 | `references/lerobot-format.md` | foundry ↔ LeRobot feature mapping, provenance schema, loader/replay, limitations |
 | `references/predicates.md` | Predicate contracts, available state fields, and review notes |
 | `references/examples/airbot_can/` | One worked example task (optional), seeds, and frozen user-authored judge |
+| `references/examples/airbot_allegro_can/` | Trimmed hooks-only example: AIRBOT Play + Allegro v3 right hand can pick-and-place, reuses the frozen `airbot_can` judge |
 
 ## Typical pipeline
 
