@@ -49,22 +49,32 @@ layout: the robot bases sit near the table's rear edge (never centred on the
 table), the workspace is in front of the bases, and a fixed third-person
 camera plus bright key/fill lights are added.
 
-| Variant | Base positions (m) | Table bounds (m) | Workspace (m) |
+**Tables / support surfaces must come from real assets**: retrieve the table
+with `asset-intake` from Robosuite or SimReady and place it according to the
+declarative contract below (top surface at `top_z`, footprint covering the
+contract bounds). Never hand-build a box or primitive tabletop. This module
+never creates or replaces table geometry; its `table` entry is placement
+metadata only.
+
+| Variant | Base positions (m) | Table placement contract (m) | Workspace (m) |
 | --- | --- | --- | --- |
-| `single` | `base_link` at `(0, 0, 0)` | adds `table`: x `[-0.05, 0.75]`, y `[-0.40, 0.40]`, top z `0.0` | x `[0.15, 0.70]`, y `[-0.25, 0.25]`, z `[0.0, 0.35]` |
-| `dual` | `left_base_link` at `(0, 0.2785, 0.0049)`, `right_base_link` at `(0, -0.2785, 0.0049)` | adds `table`: x `[-0.05, 0.75]`, y `[-0.55, 0.55]`, top z `0.0` | x `[0.15, 0.70]`, y `[-0.42, 0.42]`, z `[0.0, 0.35]` |
+| `single` | `base_link` at `(0, 0, 0)` | `asset-intake` table: top z `0.0`, bounds x `[-0.05, 0.75]`, y `[-0.40, 0.40]`, z `[-0.04, 0.0]` | x `[0.15, 0.70]`, y `[-0.25, 0.25]`, z `[0.0, 0.35]` |
+| `dual` | `left_base_link` at `(0, 0.2785, 0.0049)`, `right_base_link` at `(0, -0.2785, 0.0049)` | `asset-intake` table: top z `0.0`, bounds x `[-0.05, 0.75]`, y `[-0.55, 0.55]`, z `[-0.04, 0.0]` | x `[0.15, 0.70]`, y `[-0.42, 0.42]`, z `[0.0, 0.35]` |
 
 ```python
 from airbot_scene_defaults import apply_scene_defaults
 
 spec = robot_spec("single")                  # or "dual"
 layout = apply_scene_defaults(spec, "single")
-model = spec.compile()                       # table + scene_cam + lights attached
+model = spec.compile()                       # scene_cam + lights only; no table geom
 ```
 
-- **Table/base:** the bases are at the rear edge (`x = 0`, table rear at
-  `x = -0.05`), leaving the reachable workspace in front of them. Never shift
-  the table to centre the bases or place the bases in the middle of the table.
+- **Table/base:** retrieve a real Robosuite/SimReady table via `asset-intake`
+  and align its top surface to `table.top_z` within the contract `bounds`.
+  The bases are at the rear edge (`x = 0`, table rear at `x = -0.05`), leaving
+  the reachable workspace in front of them. Never shift the table to centre
+  the bases, place the bases in the middle of the table, or create a synthetic
+  box tabletop.
 - **Camera:** `scene_cam` uses world `+Z` up, `fovy = 50`; `single` is at
   `(0.10, -1.00, 0.80)` looking at `(0.33, 0.0, 0.08)`, `dual` is at
   `(-0.10, -1.10, 1.20)` looking at `(0.33, 0.0, 0.08)`. This frames the
@@ -76,10 +86,11 @@ model = spec.compile()                       # table + scene_cam + lights attach
   [0.45, 0.48, 0.52]`, direction `[0.25, -0.25, -1.0]`). Keep both lights (or
   equivalent brightness) so rendered scenes are not dark.
 - **Per-task tuning:** copy the variant dict from
-  `references/scene-defaults.json`, adjust values (e.g. wider workspace), and
-  pass `apply_scene_defaults(spec, "single", layout=custom)`. Existing
-  `table`, `scene_cam` and light names are left untouched, so it is safe to
-  call after composing task assets.
+  `references/scene-defaults.json`, adjust values (e.g. workspace or table
+  placement bounds for the retrieved real asset), and pass
+  `apply_scene_defaults(spec, "single", layout=custom)`. Existing `scene_cam`
+  and light names are left untouched, and no table geometry is ever added or
+  replaced, so it is safe to call after composing task assets.
 
 ## Files
 
@@ -87,11 +98,11 @@ model = spec.compile()                       # table + scene_cam + lights attach
 | --- | --- |
 | `scripts/airbot_mjcf.py` | On-demand fetch + SHA-256 verification of the MJCF bundle |
 | `scripts/airbot_robot.py` | `robot_spec(variant)` and `Robot`/`Arm`: joint/actuator indices, TCP site, finger pads, `opening(data)`, `ik(position, rotation, start)`, ready pose |
-| `scripts/airbot_scene_defaults.py` | `load_scene_defaults`, `look_at_xyaxes`, `apply_scene_defaults`: attach standard table, `scene_cam` and lights to an `MjSpec` |
+| `scripts/airbot_scene_defaults.py` | `load_scene_defaults`, `look_at_xyaxes`, `apply_scene_defaults`: validate the declarative table contract and attach `scene_cam` + lights to an `MjSpec` (never creates table geometry) |
 | `scripts/grasp_probe.py` | Cube-grasp probe (`build_model`, `run_seed`, `run_dual_seed`) |
 | `scripts/test_airbot_play_g2.py` | Regression tests for both assets, the adapter and the probe |
-| `scripts/test_airbot_scene_defaults.py` | Pytest checks for scene layout, camera framing and lighting defaults |
-| `references/scene-defaults.json` | Per-variant base/table/workspace ranges, `scene_cam` and light parameters |
+| `scripts/test_airbot_scene_defaults.py` | Pytest checks for table placement contract, no table geom creation, camera framing and lighting defaults |
+| `references/scene-defaults.json` | Per-variant base/workspace ranges, declarative table placement contract, `scene_cam` and light parameters |
 | `references/provenance.json` | SHA-256 of both XMLs and all 34 STL meshes + source metadata |
 | `references/NOTICE.md` | Source, license (Apache-2.0), local modifications |
 

@@ -1,4 +1,9 @@
-"""Apply standard AIRBOT Play + G2 tabletop layout, camera and lighting defaults."""
+"""Apply standard AIRBOT Play + G2 tabletop camera and lighting defaults.
+
+The table entry in ``scene-defaults.json`` is a declarative placement contract
+only: real table assets come from ``asset-intake`` (Robosuite / SimReady) or a
+robot-provided model. This module never creates table geometry.
+"""
 
 from __future__ import annotations
 
@@ -49,13 +54,18 @@ def load_scene_defaults(variant: str = "single", path: str | Path | None = None)
     return variants[variant]
 
 
-def _table_bounds(table: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+def _validate_table_contract(scene: Mapping[str, Any]) -> None:
+    table = scene["table"]
+    source = table.get("source")
+    if source not in ("asset-intake", "model"):
+        raise ValueError(f"unknown table source {source!r}; expected 'asset-intake' or 'model'")
     bounds = table["bounds"]
     lo = np.array([bounds[axis][0] for axis in "xyz"], dtype=float)
     hi = np.array([bounds[axis][1] for axis in "xyz"], dtype=float)
     if lo.shape != (3,) or not np.isfinite(lo).all() or not np.isfinite(hi).all() or np.any(hi <= lo):
         raise ValueError("table bounds must be [x, y, z] ranges with upper > lower")
-    return lo, hi
+    if not np.isclose(float(table["top_z"]), float(hi[2]), atol=1e-9):
+        raise ValueError("table top_z must equal the upper z bound")
 
 
 def apply_scene_defaults(
@@ -64,28 +74,16 @@ def apply_scene_defaults(
     *,
     layout: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Add missing default table, scene camera and lights to an ``MjSpec`` worldbody.
+    """Add missing default scene camera and lights to an ``MjSpec`` worldbody.
 
-    Existing geometry/camera/lights with the same names are left untouched, so
-    task scenes can compose these defaults without duplication.
+    The table contract is validated but no table geometry is created or
+    replaced: use a real Robosuite/SimReady table via ``asset-intake`` or the
+    robot model's own table. Existing camera/lights with the same names are
+    left untouched, so task scenes can compose these defaults.
     """
     scene = dict(load_scene_defaults(variant) if layout is None else layout)
+    _validate_table_contract(scene)
     world = spec.worldbody
-
-    table = scene["table"]
-    mode = table["mode"]
-    if mode not in ("add", "model"):
-        raise ValueError(f"unknown table mode {mode!r}")
-    if mode == "add" and spec.geom(table["name"]) is None:
-        lo, hi = _table_bounds(table)
-        world.add_geom(
-            name=table["name"],
-            type=mujoco.mjtGeom.mjGEOM_BOX,
-            pos=((lo + hi) / 2).tolist(),
-            size=((hi - lo) / 2).tolist(),
-            rgba=list(table["rgba"]),
-            friction=list(table["friction"]),
-        )
 
     camera = scene["camera"]
     xyaxes = look_at_xyaxes(camera["pos"], camera["lookat"])

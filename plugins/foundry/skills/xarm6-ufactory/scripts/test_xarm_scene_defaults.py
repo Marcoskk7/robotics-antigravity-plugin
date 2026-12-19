@@ -56,11 +56,14 @@ def test_layout_matches_asset_bases_and_table(variant):
         body = model.body(base["name"])
         np.testing.assert_allclose(data.xpos[body.id], base["pos"], atol=1e-4)
 
-    bounds = layout["table"]["bounds"]
+    table = layout["table"]
+    assert table["source"] in ("asset-intake", "model")
+    bounds = table["bounds"]
     x0, x1 = bounds["x"]
     y0, y1 = bounds["y"]
     z0, z1 = bounds["z"]
     assert z0 < z1
+    assert table["top_z"] == pytest.approx(z1)
     depth = x1 - x0
     for base in layout["bases"]:
         assert x0 < base["pos"][0] < x1
@@ -73,19 +76,36 @@ def test_layout_matches_asset_bases_and_table(variant):
     assert y0 <= workspace["y"][0] < workspace["y"][1] <= y1
     assert z1 <= workspace["z"][0] < workspace["z"][1]
 
-    if layout["table"]["mode"] == "model":
+    if table["source"] == "model":
         low, high = _mesh_bounds(model, data, model.body("base_link").id)
         np.testing.assert_allclose(low, [x0, y0, z0], atol=1e-3)
         np.testing.assert_allclose(high, [x1, y1, z1], atol=1e-3)
+    else:
+        assert variant == "single"
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
-def test_apply_scene_defaults_adds_table_camera_and_lights(variant):
+def test_apply_scene_defaults_adds_only_camera_and_lights(variant):
     layout = load_scene_defaults(variant)
+    before = robot_spec(variant).compile()
+
     spec = robot_spec(variant)
     apply_scene_defaults(spec, variant)
     model = spec.compile()
 
+    # The table contract is declarative only: no table box (or any other geom)
+    # may be added or replaced, including the dual model's built-in table and bodies.
+    assert model.ngeom == before.ngeom
+    assert model.nbody == before.nbody
+    assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "table") < 0
+    np.testing.assert_array_equal(model.geom_type, before.geom_type)
+    np.testing.assert_allclose(model.geom_size, before.geom_size)
+    np.testing.assert_allclose(model.geom_pos, before.geom_pos)
+    if variant == "dual":
+        assert layout["table"]["source"] == "model"
+
+    assert model.ncam == before.ncam + 1
+    assert model.nlight == before.nlight + len(layout["lights"])
     camera = layout["camera"]
     cam_id = model.camera(camera["name"]).id
     assert float(model.cam_fovy[cam_id]) == pytest.approx(camera["fovy"])
@@ -95,20 +115,6 @@ def test_apply_scene_defaults_adds_table_camera_and_lights(variant):
         assert model.light_type[light_id] == mujoco.mjtLightType.mjLIGHT_DIRECTIONAL
         np.testing.assert_allclose(model.light_diffuse[light_id], light["diffuse"])
     assert sum(model.light_diffuse[model.light(light["name"]).id].max() for light in layout["lights"]) >= 1.0
-
-    table = layout["table"]
-    if table["mode"] == "add":
-        geom = model.geom(table["name"])
-        assert geom.type == mujoco.mjtGeom.mjGEOM_BOX
-        bounds = table["bounds"]
-        lo = np.array([bounds[axis][0] for axis in "xyz"], dtype=float)
-        hi = np.array([bounds[axis][1] for axis in "xyz"], dtype=float)
-        np.testing.assert_allclose(geom.pos, (lo + hi) / 2.0)
-        np.testing.assert_allclose(geom.size, (hi - lo) / 2.0)
-        assert geom.pos[2] + geom.size[2] == pytest.approx(bounds["z"][1])
-    else:
-        # The dual asset already carries its own table; do not add a second one.
-        assert mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "table") < 0
 
 
 @pytest.mark.parametrize("variant", VARIANTS)
@@ -176,3 +182,8 @@ def test_custom_layout_and_look_at_validation():
         look_at_xyaxes([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])
     with pytest.raises(ValueError):
         load_scene_defaults("triple")
+
+    bad_table = copy.deepcopy(load_scene_defaults("single"))
+    bad_table["table"]["source"] = "handmade-box"
+    with pytest.raises(ValueError):
+        apply_scene_defaults(robot_spec("single"), layout=bad_table)
