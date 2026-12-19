@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -26,8 +27,7 @@ for _relative in ("airbot-play-g2/scripts", "data-flywheel/scripts"):
         sys.path.remove(_path)
     sys.path.insert(0, _path)
 
-from airbot_mjcf import resolve_airbot_xml  # noqa: E402
-from episode import model_hash  # noqa: E402
+from airbot_mjcf import MANIFEST as AIRBOT_MANIFEST, resolve_airbot_xml  # noqa: E402
 from frozen_judge import load_frozen_judge  # noqa: E402
 from task import ExpertStep, Task  # noqa: E402
 
@@ -37,6 +37,12 @@ TABLE_Z = 0.0
 CAN_XY = ([0.25, 0.33], [0.04, 0.10])
 TARGET_XY = ([0.27, 0.35], [-0.13, -0.07])
 TARGET_RADIUS = 0.075
+INSTRUCTION = "pick up the can and place it upright on the green target"
+CAMERAS = ("scene_cam", "wrist_cam")
+# Same fixed third-person camera as airbot_can.
+SCENE_CAM_POS = (0.05, -0.80, 0.65)
+SCENE_CAM_XYAXES = (0.9829, -0.1843, 0.0, 0.1057, 0.5638, 0.8191)
+SCENE_CAM_FOVY = 50.0
 CAN_RADIUS_JUDGE = 0.02995
 CAN_HEIGHT_JUDGE = 0.122
 
@@ -143,7 +149,7 @@ def smooth(x: float) -> float:
     return x * x * x * (10 + x * (-15 + 6 * x))
 
 
-def build_scene(arm_xml: Path, hand_xml: Path, can_dir: Path) -> mujoco.MjModel:
+def build_scene(arm_xml: Path, hand_xml: Path, can_dir: Path) -> mujoco.MjSpec:
     spec = mujoco.MjSpec.from_file(str(arm_xml))
     spec.option.timestep = SIM_DT
     spec.delete(spec.actuator("gripper"))
@@ -162,6 +168,12 @@ def build_scene(arm_xml: Path, hand_xml: Path, can_dir: Path) -> mujoco.MjModel:
         friction=[0.7, 0.005, 0.0001],
     )
     spec.worldbody.add_light(name="d1_light", pos=[0.5, 0, 1.8], dir=[0, 0, -1], diffuse=[0.8, 0.8, 0.8])
+    spec.worldbody.add_camera(
+        name="scene_cam",
+        pos=list(SCENE_CAM_POS),
+        xyaxes=list(SCENE_CAM_XYAXES),
+        fovy=SCENE_CAM_FOVY,
+    )
     target = spec.worldbody.add_body(name="target", mocap=True)
     target.add_geom(
         name="target_zone",
@@ -175,7 +187,7 @@ def build_scene(arm_xml: Path, hand_xml: Path, can_dir: Path) -> mujoco.MjModel:
     if not can_xml.is_file():
         can_xml = can_dir / "model.xml"
     spec.attach(mujoco.MjSpec.from_file(str(can_xml)), prefix="asset/", frame=spec.worldbody.add_frame())
-    return spec.compile()
+    return spec
 
 
 def plan(can_xy, target_xy, can_height):
@@ -273,6 +285,13 @@ def facts(arrays, scene):
     }
 
 
+def asset_revisions(can_revision: str) -> dict[str, str]:
+    """Pinned sources checked before every replay (AIRBOT, vendored Allegro, can)."""
+    airbot = os.environ.get("FOUNDRY_ASSET_REVISION") or json.loads(AIRBOT_MANIFEST.read_text())["revision"]
+    allegro = json.loads((_REPO / "assets" / "wonik_allegro" / "provenance.json").read_text())["commit"]
+    return {"airbot_play_g2": airbot, "wonik_allegro": allegro, "simready_can": can_revision}
+
+
 def make_task(
     can_dir: Path,
     *,
@@ -287,9 +306,10 @@ def make_task(
     can_dir = Path(can_dir)
 
     def build():
-        model = build_scene(resolve_airbot_xml("single"), resolve_allegro_xml(), can_dir)
+        spec = build_scene(resolve_airbot_xml("single"), resolve_allegro_xml(), can_dir)
+        model = spec.compile()
         properties = json.loads((can_dir / "properties.json").read_text())
-        return model, Robot(model), properties, model_hash(model)
+        return model, Robot(model), dict(properties, model_xml=spec.to_xml())
 
     def initialize(model, robot, properties, seed):
         data = mujoco.MjData(model)
@@ -344,8 +364,10 @@ def make_task(
             "initial_mocap_quat": data.mocap_quat.copy(),
         }
 
+    revision = json.loads((can_dir / "properties.json").read_text())["revision"]
     return Task(
         name=name,
+        instruction=INSTRUCTION,
         control_dt=CONTROL_DT,
         build=build,
         initialize=initialize,
@@ -354,6 +376,8 @@ def make_task(
         pack=pack,
         facts=facts,
         initial_arrays=initial_arrays,
+        cameras=CAMERAS,
+        asset_revisions=asset_revisions(revision),
     )
 
 

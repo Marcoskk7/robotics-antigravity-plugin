@@ -64,7 +64,6 @@ formal robot asset.
 ```python
 import sys
 from pathlib import Path
-import numpy as np
 
 example = Path("plugins/foundry/skills/data-flywheel/references/examples/airbot_allegro_can")
 sys.path.insert(0, str(example.parents[2] / "scripts"))  # data-flywheel/scripts
@@ -74,20 +73,21 @@ task_module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = task_module
 spec.loader.exec_module(task_module)
 
-from collect import collect_dataset, replay_dataset_episode
+from collect import collect_dataset
+from replay import replay_file, verify_dataset_replay
 
 can_dir = Path.home() / ".cache/foundry/assets/simready/food_beverage_can_c01_mjcf"
 task = task_module.make_task(can_dir)
-manifest = collect_dataset(task, seeds=range(10), folder="data/clean")
-model = task.build()[0]
+build = task.build()
+collect_dataset(task, seeds=range(10), path="data/clean.hdf5", build_result=build)
+assert verify_dataset_replay(task, build, "data/clean.hdf5")["pass_rate"] == 1.0
+model = build[0]
 names = [model.geom(i).name for i in range(model.ngeom)]
 score, hashes = task_module.make_scorer()  # frozen airbot_can judge
 
-for entry in manifest["episodes"]:
-    assert replay_dataset_episode(model, "data/clean", entry, task.control_dt)["accepted"]
-    with np.load(Path("data/clean") / entry["npz"], allow_pickle=False) as f:
-        arrays = {k: f[k] for k in f.files}
-    verdict = score(arrays, names, entry["scene"])  # success / conditions / values
+for i in range(10):
+    arrays, _, demo = replay_file(task, build, "data/clean.hdf5", f"demo_{i}")
+    verdict = score(arrays, names, demo["ep_meta"]["scene"])  # success / conditions / values
 ```
 
 Load `task.py` under a distinct module name (as above or with
@@ -104,6 +104,10 @@ instead of `data-flywheel/scripts/task.py`.
   well inside the 75 mm target radius.
 - Max IK residual ≤ 1e-5 m.
 - Verified with mujoco 4.1.0 (repo venv) and 4.2.0 (probe run).
+- 2026-12-19, after the robomimic HDF5 migration: seeds 0–2 collected into
+  `clean.hdf5`, replay max error 0.0, frozen judge 3/3, LeRobot export with
+  `scene_cam` (the same fixed third-person camera as `airbot_can`) and the
+  AIRBOT `wrist_cam` (on `end_link`, kept when G2 is removed).
 
 ## Notes
 
