@@ -3,10 +3,10 @@ name: airbot-play-g2
 description: >-
   AIRBOT Play six-axis arm with the G2 two-finger gripper in MuJoCo, as a
   single-arm model or a dual-arm tabletop setup: on-demand MJCF asset
-  resolution with SHA-256 verification, a robot adapter (joint indices,
-  gripper opening, TCP IK), and a cube-grasp probe. Use when simulating or
-  composing tasks for AIRBOT Play + G2. Don't use for hardware bring-up or
-  other robots.
+  resolution with SHA-256 verification, standard tabletop layout / camera /
+  lighting defaults, a robot adapter (joint indices, gripper opening, TCP IK),
+  and a cube-grasp probe. Use when simulating or composing tasks for AIRBOT
+  Play + G2. Don't use for hardware bring-up or other robots.
 metadata:
   publisher: marcos
 ---
@@ -41,14 +41,57 @@ xml_path = resolve_airbot_xml("dual")    # dual   -> cached, hash-verified airbo
   (base URL, e.g. a local `file://` mirror), `FOUNDRY_ASSET_REVISION`.
 - Any mishash or download failure raises; files are never used unverified.
 
+## Default tabletop scene
+
+`references/scene-defaults.json` is the standard one-line-task tabletop
+convention. Use it before placing task objects instead of improvising a
+layout: the robot bases sit near the table's rear edge (never centred on the
+table), the workspace is in front of the bases, and a fixed third-person
+camera plus bright key/fill lights are added.
+
+| Variant | Base positions (m) | Table bounds (m) | Workspace (m) |
+| --- | --- | --- | --- |
+| `single` | `base_link` at `(0, 0, 0)` | adds `table`: x `[-0.05, 0.75]`, y `[-0.40, 0.40]`, top z `0.0` | x `[0.15, 0.70]`, y `[-0.25, 0.25]`, z `[0.0, 0.35]` |
+| `dual` | `left_base_link` at `(0, 0.2785, 0.0049)`, `right_base_link` at `(0, -0.2785, 0.0049)` | adds `table`: x `[-0.05, 0.75]`, y `[-0.55, 0.55]`, top z `0.0` | x `[0.15, 0.70]`, y `[-0.42, 0.42]`, z `[0.0, 0.35]` |
+
+```python
+from airbot_scene_defaults import apply_scene_defaults
+
+spec = robot_spec("single")                  # or "dual"
+layout = apply_scene_defaults(spec, "single")
+model = spec.compile()                       # table + scene_cam + lights attached
+```
+
+- **Table/base:** the bases are at the rear edge (`x = 0`, table rear at
+  `x = -0.05`), leaving the reachable workspace in front of them. Never shift
+  the table to centre the bases or place the bases in the middle of the table.
+- **Camera:** `scene_cam` uses world `+Z` up, `fovy = 50`; `single` is at
+  `(0.10, -1.00, 0.80)` looking at `(0.33, 0.0, 0.08)`, `dual` is at
+  `(-0.10, -1.10, 1.20)` looking at `(0.33, 0.0, 0.08)`. This frames the
+  table/workspace and both arms; a 10 cm upright object covers >= 22 px at
+  640x480. Keep objects inside the workspace and do not pull the camera farther
+  back.
+- **Lighting:** directional `scene_key_light` (`diffuse [0.85, 0.85, 0.85]`,
+  direction `[-0.2, 0.25, -1.0]`) and `scene_fill_light` (`diffuse
+  [0.45, 0.48, 0.52]`, direction `[0.25, -0.25, -1.0]`). Keep both lights (or
+  equivalent brightness) so rendered scenes are not dark.
+- **Per-task tuning:** copy the variant dict from
+  `references/scene-defaults.json`, adjust values (e.g. wider workspace), and
+  pass `apply_scene_defaults(spec, "single", layout=custom)`. Existing
+  `table`, `scene_cam` and light names are left untouched, so it is safe to
+  call after composing task assets.
+
 ## Files
 
 | File | Purpose |
 | --- | --- |
 | `scripts/airbot_mjcf.py` | On-demand fetch + SHA-256 verification of the MJCF bundle |
 | `scripts/airbot_robot.py` | `robot_spec(variant)` and `Robot`/`Arm`: joint/actuator indices, TCP site, finger pads, `opening(data)`, `ik(position, rotation, start)`, ready pose |
+| `scripts/airbot_scene_defaults.py` | `load_scene_defaults`, `look_at_xyaxes`, `apply_scene_defaults`: attach standard table, `scene_cam` and lights to an `MjSpec` |
 | `scripts/grasp_probe.py` | Cube-grasp probe (`build_model`, `run_seed`, `run_dual_seed`) |
 | `scripts/test_airbot_play_g2.py` | Regression tests for both assets, the adapter and the probe |
+| `scripts/test_airbot_scene_defaults.py` | Pytest checks for scene layout, camera framing and lighting defaults |
+| `references/scene-defaults.json` | Per-variant base/table/workspace ranges, `scene_cam` and light parameters |
 | `references/provenance.json` | SHA-256 of both XMLs and all 34 STL meshes + source metadata |
 | `references/NOTICE.md` | Source, license (Apache-2.0), local modifications |
 
@@ -100,5 +143,6 @@ task success judge**.
 ## Tests
 
 ```bash
+python -m pytest -q scripts/test_airbot_scene_defaults.py
 python scripts/test_airbot_play_g2.py -v
 ```
