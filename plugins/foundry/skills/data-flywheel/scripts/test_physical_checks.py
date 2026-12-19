@@ -130,6 +130,59 @@ def test_release_settle_checks_velocity_field_too():
     assert result.conditions["settle_displacement"]
 
 
+def test_release_settle_rejects_speed_exactly_at_limit():
+    t = np.array([0.0, 0.5, 1.5, 2.5])
+    position = np.zeros((t.size, 3))
+    velocity = np.zeros((t.size, 6))
+    velocity[:, 3] = SETTLE_MAX_SPEED_M_S  # exactly 2 mm/s
+    result = release_settle(
+        t, position, release_time_s=0.5, velocity_m_s=velocity
+    )
+    assert not result.passed
+    assert result.conditions["settle_duration"]
+    assert not result.conditions["settle_speed"]
+    assert result.conditions["settle_displacement"]
+
+    below = velocity.copy()
+    below[:, 3] = SETTLE_MAX_SPEED_M_S * 0.999
+    passed = release_settle(
+        t, position, release_time_s=0.5, velocity_m_s=below
+    )
+    assert passed.passed
+    assert passed.conditions["settle_speed"]
+
+    # Position-derived speed exactly at the limit (0.001 m over 0.5 s).
+    derived_t = np.array([0.0, 0.5, 1.0, 2.5])
+    derived_position = np.zeros((derived_t.size, 3))
+    derived_position[2:, 0] = 0.001
+    derived = release_settle(
+        derived_t, derived_position, release_time_s=0.5
+    )
+    assert not derived.passed
+    assert not derived.conditions["settle_speed"]
+    assert derived.conditions["settle_displacement"]
+
+
+def test_release_settle_rejects_displacement_exactly_at_limit():
+    t = np.array([0.0, 0.5, 1.5, 2.5])
+    position = np.zeros((t.size, 3))
+    position[2, 0] = SETTLE_MAX_DISPLACEMENT_M / 2.0
+    position[3, 0] = SETTLE_MAX_DISPLACEMENT_M  # exactly 2 mm over 2 s
+    result = release_settle(t, position, release_time_s=0.5)
+    assert not result.passed
+    assert result.conditions["settle_duration"]
+    assert result.conditions["settle_speed"]
+    assert not result.conditions["settle_displacement"]
+    assert result.values["max_displacement_m"] == SETTLE_MAX_DISPLACEMENT_M
+
+    below = position.copy()
+    below[2, 0] = SETTLE_MAX_DISPLACEMENT_M * 0.499
+    below[3, 0] = SETTLE_MAX_DISPLACEMENT_M * 0.999
+    passed = release_settle(t, below, release_time_s=0.5)
+    assert passed.passed
+    assert passed.conditions["settle_displacement"]
+
+
 def test_check_release_settle_uses_phase_boundary_and_pose_alias():
     phases = ["approach"] * 10 + ["release"] * 10 + ["settle"] * 230
     arrays = episode_arrays(phases=phases)

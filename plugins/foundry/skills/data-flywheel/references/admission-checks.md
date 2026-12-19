@@ -15,7 +15,7 @@ issue, report it and use the approved asset/asset-intake route instead.
 
 | Check | Defaults | Field shape |
 | --- | --- | --- |
-| Post-release settle (`release_settle`) | `min_duration_s=2.0`, `max_speed_m_s=0.002` (2 mm/s), `max_displacement_m=0.002` (2 mm), optional `max_sample_gap_s` | `time_s` `(N,)`, `position_m` `(N, 3)` or pose `(N, 7)`, optional `velocity_m_s` `(N, 3)` or `(N, 6)` (linear last 3) |
+| Post-release settle (`release_settle`) | `min_duration_s=2.0`, `max_speed_m_s=0.002` (2 mm/s, strict `<`), `max_displacement_m=0.002` (2 mm, strict `<`), optional `max_sample_gap_s` | `time_s` `(N,)`, `position_m` `(N, 3)` or pose `(N, 7)`, optional `velocity_m_s` `(N, 3)` or `(N, 6)` (linear last 3) |
 | Contact hold (`contact_hold_confirmed`) | `min_force_n=0.02` (all pad groups must exceed in every window sample), `min_duration_s=0.0` | `time_s` `(N,)`, `pad_forces_n` `(N, groups)` |
 | Contact release (`contact_released`) | `max_force_n=0.02` (all groups at or below) | same as contact hold |
 | Kinematic hold (`hold_confirmed`) | `max_relative_drift_m=0.01` (10 mm), `min_object_motion_m=0.005` (5 mm), `min_duration_s=0.0` | `time_s`, `object_position_m`, `gripper_position_m` (`(N, 3)` or `(N, 7)`) |

@@ -157,8 +157,8 @@ def release_settle(
 
     The post-release window is every sample with ``time_s >= release_time_s``
     (at least two samples). It must span ``min_duration_s`` (default 2 s),
-    keep linear speed at or below ``max_speed_m_s`` (default 2 mm/s), and keep
-    displacement from the first post-release sample at or below
+    keep linear speed strictly below ``max_speed_m_s`` (default 2 mm/s), and
+    keep displacement from the first post-release sample strictly below
     ``max_displacement_m`` (default 2 mm). ``velocity_m_s`` may be ``(N, 3)``
     linear velocity or ``(N, 6)`` with angular velocity first and linear
     velocity last (the episode ``can_velocity``/``object_velocity`` layout).
@@ -217,8 +217,8 @@ def release_settle(
     displacement = float(np.max(np.linalg.norm(pw - pw[0], axis=1)))
     conditions = {
         "settle_duration": tw.size >= 2 and span >= duration_limit - EPS,
-        "settle_speed": max_speed <= speed_limit + EPS,
-        "settle_displacement": displacement <= displacement_limit + EPS,
+        "settle_speed": max_speed < speed_limit,
+        "settle_displacement": displacement < displacement_limit,
     }
     if gap_limit is not None:
         conditions["sample_gap"] = gap <= gap_limit + EPS
@@ -426,7 +426,7 @@ def contact_released(
     gap = float(np.max(np.diff(tw))) if tw.size >= 2 else 0.0
     conditions = {
         "release_duration": tw.size >= 2 and span >= duration_limit - EPS,
-        "pads_released": bool(np.all(fw <= force_limit + EPS)),
+        "pads_released": bool(np.all(fw <= force_limit)),
     }
     if gap_limit is not None:
         conditions["sample_gap"] = gap <= gap_limit + EPS
@@ -494,8 +494,8 @@ def hold_confirmed(
     gripper_motion = float(np.max(np.linalg.norm(gw - gw[0], axis=1)))
     conditions = {
         "window_duration": tw.size >= 2 and span >= duration_limit - EPS,
-        "relative_position": drift <= drift_limit + EPS,
-        "object_moved": object_motion >= motion_limit - EPS,
+        "relative_position": drift <= drift_limit,
+        "object_moved": object_motion >= motion_limit,
     }
     if gap_limit is not None:
         conditions["sample_gap"] = gap <= gap_limit + EPS
@@ -715,6 +715,6 @@ def handoff_confirmed(
             limit = _finite_number(
                 max_relative_drift_m, "max_relative_drift_m", minimum=0.0
             )
-            conditions["sender_released"] = drift >= limit + EPS
+            conditions["sender_released"] = drift >= limit
             values["sender_relative_drift_m"] = drift
     return _result(conditions, values)
