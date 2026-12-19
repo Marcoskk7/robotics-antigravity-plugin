@@ -47,6 +47,12 @@ modules in `data-flywheel/scripts/` stay robot- and task-agnostic.
     actual inputs; the 12k fixed recipe trains to low error while scene
     coverage (200 vs 25 demonstrations) still controls held-out success.
   - `make_scorer(judge_dir)` loads the frozen judge via `frozen_judge`.
+  - instruction (`Task.instruction`, required): `pull the door open by its
+    handle`; `asset_revisions` = AIRBOT asset revision + Robosuite revision.
+  - cameras (`Task.cameras`): fixed third-person `scene_cam` added in
+    `build()` (`pos = [-0.45, -0.75, 0.95]`, looking at `[0.38, 0.05, 0.18]`,
+    `fovy = 50`; sees the arm base, the arm, the handle and the door panel)
+    and the robot's `wrist_cam`. Cameras do not affect dynamics.
 - `judge/` — frozen door judge (`judge.py`, `test_judge.py`, `FROZEN.sha256`,
   `README.md`). **Do not edit**; the skill verifies `FROZEN.sha256` before
   every call. The judge was written by the agent and frozen on 2026-12-17
@@ -74,13 +80,19 @@ From the `repos/rap-wt-door-closed-loop` repository root:
 ```bash
 python plugins/foundry/skills/data-flywheel/references/examples/airbot_door/run_closed_loop.py \
   [--asset-xml <door.xml>] \
-  [--output-dir <output_dir>]
+  [--output-dir <output_dir>] \
+  [--export lerobot,robomimic_obs]
 ```
 
 - `--asset-xml` defaults to the pinned Robosuite cache entry for
   `objects/door.xml`; if missing, `asset-intake`'s `fetch_robosuite_asset`
   downloads the pinned asset and its referenced files.
 - `--output-dir` defaults to `generated/` in this folder (gitignored).
+- `--export` (off by default) exports `clean.hdf5` after the run to
+  `exports/clean_lerobot/` (LeRobot v3.0, `scene_cam` + `wrist_cam` videos at
+  224×224, instruction as `task`, labels sidecar) and/or
+  `exports/clean_robomimic_obs.hdf5` (robomimic `obs/` with rendered
+  images). Exports never change the closed-loop numbers.
 
 The single command performs:
 
@@ -88,23 +100,29 @@ The single command performs:
    **not read until all 12 final student checkpoints are trained and hash
    verified/locked**; then validate `held_out_seeds.json` (50 unique seeds,
    disjoint from train).
-2. Collect 200 clean demonstrations, admit every episode by exact replay
-   (`replay_dataset_episode`, threshold `1e-12`; any rejection raises), and
-   compute `replay_pass_rate`. The mocap anchor pose is part of the integration
-   state, so replay reconstructs the same door placement.
-3. Score clean episodes with the frozen judge loaded through
-   `airbot_door/task.py:make_scorer`; labels are written to `labels.json`.
+2. Collect 200 clean demonstrations into `clean.hdf5` (robomimic layout, see
+   `../../dataset-format.md`), admit every demo by exact replay
+   (`replay.replay_demo`: full integration-state comparison after every
+   control step, threshold `1e-12`; any rejection raises), and compute
+   `replay_pass_rate`. The mocap anchor pose is part of the integration state,
+   so replay reconstructs the same door placement.
+3. Score the **replayed** arrays of every clean demo with the frozen judge
+   loaded through `airbot_door/task.py:make_scorer`; labels are written to
+   `clean.labels.json` (never inside the HDF5).
 4. Degrade clean data:
-   - `noise30`: `write_noise_dataset(..., fraction=0.30, rng_tag=30)`;
-   - `subset25`: `write_subset_dataset(..., count=25,
-     selection_seed=20261214, variant="subset25")`;
+   - `noise30`: `write_noise_labels(clean.hdf5, fraction=0.30, rng_tag=30)`
+     adds `action_labels/noise30` to every clean demo (training-only labels;
+     the executed actions and states stay clean);
+   - `subset25`: `write_subset_mask(clean.hdf5, count=25,
+     selection_seed=20261214)` writes the filter key `mask/subset25`;
    - `failures`: `np.random.default_rng(20261215).permutation(train_seeds)[:60]`
      with 20 seeds each for `miss_handle`, `never_close`, `partial_open`;
      collected with the failure transform bound via `dataclasses.replace`,
      scored with the frozen judge (any successful candidate raises),
-     replay-verified, and written with `labels.json`;
-   - `mixed_fail`: `mix_failed_dataset(clean, failures, mixed_fail)` plus
-     frozen-judge labels (140 successes / 60 failures expected).
+     replay-verified, and written to `failures.hdf5` + `failures.labels.json`;
+   - `mixed_fail`: `mix_failed_dataset(clean.hdf5, failures.hdf5,
+     mixed_fail.hdf5)` copies demos into a separate file, plus frozen-judge
+     labels (140 successes / 60 failures expected).
 5. Train the fixed `time_absolute_noise_rawstd` BC recipe for 4 datasets × 3
    training seeds `(17, 29, 43)`: 12-dim observations (door anchor xyz, door
    yaw, initial arm qpos, pull target angle, episode step / 560), 7-dim
@@ -121,14 +139,17 @@ The single command performs:
 
 Outputs under `--output-dir` (default `generated/`):
 
-- `results.json` — provenance (judge hashes, model hash, seed hashes, source
-  hashes, versions, timings, platform, door/arena XML hashes and Robosuite
-  revision, dataset hashes),
-  four-group Wilson table data and `all_degraded_gap_at_least_20pp`.
+- `results.json` — provenance (judge hashes, asset revisions, seed hashes,
+  source hashes, versions, timings, platform, door/arena XML hashes and
+  Robosuite revision, dataset file names), four-group Wilson table data and
+  `all_degraded_gap_at_least_20pp`.
 - `wilson_table.md` — four-group table with Wilson 95% CIs, gap threshold
   flags, failed-condition counts and failure combinations.
-- `clean/`, `noise30/`, `subset25/`, `failures/`, `mixed_fail/` — datasets and
-  separate `labels.json` files.
+- `clean.hdf5` (with `action_labels/noise30` and `mask/subset25`),
+  `failures.hdf5`, `mixed_fail.hdf5` and their `*.labels.json` sidecars.
+  Students load `clean` = `clean.hdf5`, `noise30` = `clean.hdf5` +
+  `action_label="noise30"`, `subset25` = `clean.hdf5` +
+  `filter_key="subset25"`, `mixed_fail` = `mixed_fail.hdf5`.
 - `students/<dataset>/seed_<seed>.pt` + per-model JSON,
   `student_training.json`, `student_evaluation.json`,
   `evaluation/<dataset>/train_<seed>/results.json`, `student_data.json`.
@@ -154,9 +175,11 @@ and writes, into the same output folder, `batch_report.md` plus
    training dataset / injected failure type and one keyframe strip per
    category.
 
-Keyframes are rendered with `mujoco.Renderer` while replaying from the
-recorded initial integration state and `ctrl` (rendered `qpos` must match the
-recorded `qpos`); student rollouts are re-run from the locked checkpoints and
+Keyframes are rendered with `mujoco.Renderer` while replaying: expert and
+injected-failure demos are read from `clean.hdf5` / `failures.hdf5` and
+replayed through the shared `replay.py` (full integration state must match the
+recorded `states` after every control step); verdicts come from
+`clean.labels.json` / `failures.labels.json`. Student rollouts are re-run from the locked checkpoints and
 their frozen-judge verdict must match `student_evaluation.json`. On macOS no
 `MUJOCO_GL` is needed; on headless Linux set `MUJOCO_GL=egl` (or `osmesa`).
 Requires Pillow.

@@ -8,6 +8,7 @@ composes ``airbot-play-g2`` (robot model/adapter) and ``asset-intake``
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Iterable
@@ -23,7 +24,7 @@ for _relative in ("airbot-play-g2/scripts", "data-flywheel/scripts", "asset-inta
         sys.path.insert(0, _path)
 
 from airbot_robot import Robot, robot_spec  # noqa: E402
-from episode import model_hash  # noqa: E402
+from airbot_mjcf import MANIFEST as AIRBOT_MANIFEST  # noqa: E402
 from frozen_judge import load_frozen_judge  # noqa: E402
 from physics_gate import check as physics_gate  # noqa: E402
 from task import ExpertStep, Task  # noqa: E402
@@ -36,6 +37,12 @@ CONTROL_DT = 0.02
 STEPS = 740
 CAN_MASS_RANGE = (0.035, 0.043)
 FAILURE_TYPES = ("outside_target", "never_close", "never_release")
+INSTRUCTION = "pick up the can and place it upright on the green target"
+CAMERAS = ("scene_cam", "wrist_cam")
+# Fixed third-person camera: front-left-above, looking at [0.20, 0.0, 0.08].
+SCENE_CAM_POS = (0.05, -0.80, 0.65)
+SCENE_CAM_XYAXES = (0.9829, -0.1843, 0.0, 0.1057, 0.5638, 0.8191)
+SCENE_CAM_FOVY = 50.0
 
 
 def smooth(x: float) -> float:
@@ -180,6 +187,15 @@ def facts(arrays, scene):
     }
 
 
+def airbot_revision() -> str:
+    """AIRBOT asset revision as resolved by ``airbot_mjcf.resolve_airbot_xml``."""
+    return os.environ.get("FOUNDRY_ASSET_REVISION") or json.loads(AIRBOT_MANIFEST.read_text())["revision"]
+
+
+def asset_revisions(properties_revision: str) -> dict[str, str]:
+    return {"airbot_play_g2": airbot_revision(), "simready_can": properties_revision}
+
+
 def make_task(
     asset_dir: Path,
     judge_dir: Path | None = None,
@@ -215,6 +231,12 @@ def make_task(
             friction=[0.7, 0.005, 0.0001],
         )
         spec.worldbody.add_light(name="d1_light", pos=[0.5, 0, 1.8], dir=[0, 0, -1], diffuse=[0.8, 0.8, 0.8])
+        spec.worldbody.add_camera(
+            name="scene_cam",
+            pos=list(SCENE_CAM_POS),
+            xyaxes=list(SCENE_CAM_XYAXES),
+            fovy=SCENE_CAM_FOVY,
+        )
         target = spec.worldbody.add_body(name="target", mocap=True)
         target.add_geom(
             name="target_zone",
@@ -230,7 +252,7 @@ def make_task(
         can_spec = mujoco.MjSpec.from_file(str(can_xml))
         spec.attach(can_spec, prefix="asset/", frame=spec.worldbody.add_frame())
         model = spec.compile()
-        return model, Robot(model), properties, model_hash(model)
+        return model, Robot(model), dict(properties, model_xml=spec.to_xml())
 
     def initialize(model, robot, properties, seed):
         data = mujoco.MjData(model)
@@ -301,8 +323,10 @@ def make_task(
     def make_scorer():
         return load_frozen_judge(judge_dir)
 
+    revision = json.loads((asset_dir / "properties.json").read_text())["revision"]
     return Task(
         name=name,
+        instruction=INSTRUCTION,
         control_dt=CONTROL_DT,
         build=build,
         initialize=initialize,
@@ -312,6 +336,8 @@ def make_task(
         facts=facts,
         initial_arrays=initial_arrays,
         manifest_extras=manifest_extras,
+        cameras=CAMERAS,
+        asset_revisions=asset_revisions(revision),
     )
 
 

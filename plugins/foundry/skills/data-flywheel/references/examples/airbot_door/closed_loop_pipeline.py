@@ -28,14 +28,13 @@ from closed_loop_data import (
     assert_no_task_labels,
     build_failures_dataset,
     build_mixed_dataset,
-    build_noise30_dataset,
-    build_subset25_dataset,
+    build_noise30_labels,
+    build_subset25_mask,
     collect_clean_dataset,
-    sha256,
-    verify_replay,
-    write_dataset_labels,
-    write_json,
+    label_dataset,
+    labels_path,
 )
+from dataset import write_json
 from closed_loop_report import (
     aggregate_evaluation,
     build_dataset_info,
@@ -49,7 +48,7 @@ from closed_loop_student import (
     load_locked_models,
     train_students,
 )
-from frozen_judge import verify_frozen
+from frozen_judge import sha256, verify_frozen
 
 
 def _prepare_context(asset_xml: Path | None, output_dir: Path) -> dict[str, Any]:
@@ -82,7 +81,6 @@ def _prepare_context(asset_xml: Path | None, output_dir: Path) -> dict[str, Any]
         "scorer": scorer,
         "task": task,
         "build_result": build_result,
-        "model_sha": build_result[3],
     }
 
 
@@ -90,27 +88,22 @@ def _collect_clean_stage(
     ctx: dict[str, Any], timings: dict[str, Any], progress: bool
 ) -> dict[str, Any]:
     task, build_result = ctx["task"], ctx["build_result"]
-    model = build_result[0]
-    clean_dir = ctx["output_dir"] / "clean"
+    clean_path = ctx["output_dir"] / "clean.hdf5"
     stage_start = time.perf_counter()
-    clean_manifest = collect_clean_dataset(
-        task, ctx["train_seeds"], clean_dir, build_result, progress=progress
+    collect_clean_dataset(
+        task, ctx["train_seeds"], clean_path, build_result, progress=progress
     )
     timings["collect_clean"] = time.perf_counter() - stage_start
     stage_start = time.perf_counter()
-    clean_replay = verify_replay(
-        model, clean_dir, clean_manifest, task.control_dt, label="clean"
+    assert_no_task_labels(clean_path)
+    # Exact replay admission and frozen-judge scoring on the replayed arrays.
+    clean_meta, clean_labels, clean_replay = label_dataset(
+        task, build_result, clean_path, ctx["scorer"], label="clean"
     )
-    timings["replay_clean"] = time.perf_counter() - stage_start
-    stage_start = time.perf_counter()
-    assert_no_task_labels(clean_dir, clean_manifest)
-    clean_labels = write_dataset_labels(
-        clean_dir, clean_manifest, ctx["scorer"], ctx["judge_hashes"]
-    )
-    timings["labels_clean"] = time.perf_counter() - stage_start
+    timings["replay_and_labels_clean"] = time.perf_counter() - stage_start
     return {
-        "dir": clean_dir,
-        "manifest": clean_manifest,
+        "path": clean_path,
+        "meta": clean_meta,
         "replay": clean_replay,
         "labels": clean_labels,
     }
@@ -121,18 +114,16 @@ def _build_noise_subset(
     clean_stage: dict[str, Any],
     degrade_timings: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    clean_dir, output_dir = clean_stage["dir"], ctx["output_dir"]
+    clean_path = clean_stage["path"]
     stage_start = time.perf_counter()
-    noise_dir = output_dir / "noise30"
-    noise_manifest = build_noise30_dataset(clean_dir, noise_dir)
+    noise_variant = build_noise30_labels(clean_path)
     degrade_timings["noise30"] = time.perf_counter() - stage_start
     stage_start = time.perf_counter()
-    subset_dir = output_dir / "subset25"
-    subset_manifest = build_subset25_dataset(clean_dir, subset_dir)
+    subset_variant = build_subset25_mask(clean_path)
     degrade_timings["subset25"] = time.perf_counter() - stage_start
     return (
-        {"dir": noise_dir, "manifest": noise_manifest},
-        {"dir": subset_dir, "manifest": subset_manifest},
+        {"path": clean_path, "action_label": "noise30", "variant": noise_variant},
+        {"path": clean_path, "filter_key": "subset25", "variant": subset_variant},
     )
 
 
@@ -144,24 +135,23 @@ def _build_failures_stage(
 ) -> dict[str, Any]:
     output_dir = ctx["output_dir"]
     stage_start = time.perf_counter()
-    failures_dir = output_dir / "failures"
-    failures_manifest, failure_labels, failure_replay = build_failures_dataset(
+    failures_path = output_dir / "failures.hdf5"
+    failures_meta, failure_labels, failure_replay = build_failures_dataset(
         ctx["task"],
         ctx["task_module"],
         ctx["train_seeds"],
-        clean_stage["dir"],
-        clean_stage["manifest"],
-        failures_dir,
+        clean_stage["path"],
+        clean_stage["meta"],
+        failures_path,
         output_dir,
         ctx["build_result"],
         ctx["scorer"],
-        ctx["judge_hashes"],
         plan=failure_plan,
     )
     degrade_timings["failures"] = time.perf_counter() - stage_start
     return {
-        "dir": failures_dir,
-        "manifest": failures_manifest,
+        "path": failures_path,
+        "meta": failures_meta,
         "labels": failure_labels,
         "replay": failure_replay,
     }
@@ -174,32 +164,29 @@ def _build_mixed_stage(
     degrade_timings: dict[str, Any],
 ) -> dict[str, Any]:
     stage_start = time.perf_counter()
-    assert_no_task_labels(failures_stage["dir"], failures_stage["manifest"])
-    mixed_dir = ctx["output_dir"] / "mixed_fail"
-    mixed_manifest, mixed_labels = build_mixed_dataset(
-        clean_stage["dir"],
-        failures_stage["dir"],
-        mixed_dir,
+    assert_no_task_labels(failures_stage["path"])
+    mixed_path = ctx["output_dir"] / "mixed_fail.hdf5"
+    mixed_meta, mixed_labels = build_mixed_dataset(
+        ctx["task"],
+        ctx["build_result"],
+        clean_stage["path"],
+        failures_stage["path"],
+        mixed_path,
         ctx["scorer"],
-        ctx["judge_hashes"],
     )
     degrade_timings["mixed_fail"] = time.perf_counter() - stage_start
-    return {"dir": mixed_dir, "manifest": mixed_manifest, "labels": mixed_labels}
+    return {"path": mixed_path, "meta": mixed_meta, "labels": mixed_labels}
 
 
 def _scan_label_separation(
-    noise_stage: dict[str, Any],
-    subset_stage: dict[str, Any],
+    clean_stage: dict[str, Any],
     mixed_stage: dict[str, Any],
     degrade_timings: dict[str, Any],
 ) -> None:
     stage_start = time.perf_counter()
-    for name, stage in (
-        ("noise30", noise_stage),
-        ("subset25", subset_stage),
-        ("mixed_fail", mixed_stage),
-    ):
-        assert_no_task_labels(stage["dir"], stage["manifest"])
+    # noise30/subset25 live inside clean.hdf5 (action_labels/, mask/).
+    for stage in (clean_stage, mixed_stage):
+        assert_no_task_labels(stage["path"])
     degrade_timings["label_separation_scan"] = time.perf_counter() - stage_start
 
 
@@ -212,11 +199,11 @@ def _check_dataset_counts(
     mixed_stage: dict[str, Any],
 ) -> None:
     episode_counts = {
-        "clean": len(clean_stage["manifest"]["episodes"]),
-        "noise30": len(noise_stage["manifest"]["episodes"]),
-        "subset25": len(subset_stage["manifest"]["episodes"]),
-        "failures": len(failures_stage["manifest"]["episodes"]),
-        "mixed_fail": len(mixed_stage["manifest"]["episodes"]),
+        "clean": len(clean_stage["meta"]["episodes"]),
+        "noise30": int(noise_stage["variant"]["episodes"]),
+        "subset25": int(subset_stage["variant"]["episodes"]),
+        "failures": len(failures_stage["meta"]["episodes"]),
+        "mixed_fail": len(mixed_stage["meta"]["episodes"]),
     }
     expected = {
         "clean": len(ctx["train_seeds"]),
@@ -252,7 +239,7 @@ def _build_degradation_stage(
         ctx, clean_stage, failure_plan, degrade_timings
     )
     mixed_stage = _build_mixed_stage(ctx, clean_stage, failures_stage, degrade_timings)
-    _scan_label_separation(noise_stage, subset_stage, mixed_stage, degrade_timings)
+    _scan_label_separation(clean_stage, mixed_stage, degrade_timings)
     _check_dataset_counts(
         ctx, clean_stage, noise_stage, subset_stage, failures_stage, mixed_stage
     )
@@ -291,10 +278,11 @@ def _train_and_lock_stage(
         output_dir,
         ctx["task_module"],
         ctx["train_seeds"],
+        task=ctx["task"],
+        build_result=ctx["build_result"],
         datasets=DATASETS,
         training_seeds=TRAINING_SEEDS,
         settings=RECIPE_SETTINGS,
-        dataset_folders={name: output_dir / name for name in DATASETS},
         progress=progress,
     )
     timings["training"] = time.perf_counter() - stage_start
@@ -304,10 +292,10 @@ def _train_and_lock_stage(
     locked_models = load_locked_models(training_summary, output_dir)
     for item in locked_models:
         if (
-            item["record"]["model_sha256"] != ctx["model_sha"]
-            or item["checkpoint"]["model_sha256"] != ctx["model_sha"]
+            item["record"]["asset_revisions"] != dict(ctx["task"].asset_revisions)
+            or item["checkpoint"]["asset_revisions"] != dict(ctx["task"].asset_revisions)
         ):
-            raise ValueError("student checkpoint model hash does not match the built scene")
+            raise ValueError("student checkpoint asset revisions do not match the task")
     return {
         "summary": training_summary,
         "summary_path": training_summary_path,
@@ -355,7 +343,7 @@ def _evaluate_stage(
         ctx["task"],
         ctx["task_module"],
         ctx["build_result"],
-        clean_stage["manifest"],
+        clean_stage["meta"],
         training_stage["locked_models"],
         held_out_seeds,
         ctx["output_dir"],
@@ -395,7 +383,7 @@ def _write_results(
     provenance = build_provenance(
         judge_dir=ctx["judge_dir"],
         judge_hashes=ctx["judge_hashes"],
-        model_sha=ctx["model_sha"],
+        asset_revisions=dict(ctx["task"].asset_revisions),
         train_seeds_path=ctx["train_seeds_path"],
         held_out_seeds_sha=evaluation_stage["held_out_seeds_sha"],
         resolved_asset_xml=ctx["asset_xml"],
@@ -446,11 +434,50 @@ def _print_summary(
     print(f"wilson_table: {table_path}")
 
 
+EXPORT_FORMATS = ("lerobot", "robomimic_obs")
+
+
+def _export_stage(
+    ctx: dict[str, Any],
+    clean_stage: dict[str, Any],
+    formats: Sequence[str],
+    timings: dict[str, Any],
+) -> dict[str, str]:
+    """Optional exports of clean.hdf5 (off by default; never changes the numbers)."""
+    unknown = sorted(set(formats) - set(EXPORT_FORMATS))
+    if unknown:
+        raise ValueError(f"unknown export formats: {unknown}; choose from {EXPORT_FORMATS}")
+    exports_dir = ctx["output_dir"] / "exports"
+    written: dict[str, str] = {}
+    labels = labels_path(clean_stage["path"])
+    for name in formats:
+        stage_start = time.perf_counter()
+        if name == "lerobot":
+            from lerobot_export import export_lerobot
+
+            target = exports_dir / "clean_lerobot"
+            export_lerobot(
+                clean_stage["path"], ctx["task"], target, build_result=ctx["build_result"],
+                labels_path=labels, robot_type="airbot_play_g2",
+            )
+        else:
+            from robomimic_obs_export import export_robomimic_obs
+
+            target = exports_dir / "clean_robomimic_obs.hdf5"
+            export_robomimic_obs(
+                clean_stage["path"], ctx["task"], target, build_result=ctx["build_result"]
+            )
+        timings[f"export_{name}"] = time.perf_counter() - stage_start
+        written[name] = str(target)
+    return written
+
+
 def run_pipeline(
     asset_xml: Path | None = None,
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     *,
     progress: bool = True,
+    exports: Sequence[str] = (),
 ) -> dict[str, Any]:
     total_start = time.perf_counter()
     ctx = _prepare_context(asset_xml, output_dir)
@@ -471,6 +498,9 @@ def run_pipeline(
         timings,
         total_start,
     )
+    if exports:
+        results["exports"] = _export_stage(ctx, clean_stage, exports, timings)
+        write_json(ctx["output_dir"] / "results.json", results)
     _print_summary(
         results,
         evaluation_stage["table_markdown"],

@@ -1,86 +1,122 @@
-# Episode & dataset format (`foundry.dataset.v1`)
+# Dataset format (`foundry.robomimic_hdf5.v1`)
 
-One folder per dataset variant: `clean`, `noise30`, `subset25`, `mixed_fail`, ...
-Generated folders are never committed; they are reproducible from the task hooks.
+data-flywheel stores every dataset as **one HDF5 file in the
+[robomimic dataset layout](https://robomimic.github.io/docs/datasets/overview.html)**.
+Generated files are never committed; they are reproducible from the task hooks.
+Exports (LeRobot, robomimic with rendered observations) are derived from these
+files and never write back to them.
 
-## Folder layout
+The previous `foundry.dataset.v1` npz/folder format was retired on 2026-12-18
+(migration proposal `docs/proposals/robomimic-hdf5-migration.md`); there is
+no converter: re-collect with the current pipeline.
+
+## Files
 
 ```text
-<dataset>/
-├── manifest.json            # schema, model_sha256, episodes[], model metadata
-├── episode_%06d.npz         # arrays for one episode (seed = 0-padded id)
-├── episode_%06d.json        # per-episode metadata
-├── episode_%06d.facts.json  # raw numerical facts (never task labels)
-└── labels.json              # optional, from the user-authored frozen judge
+<output>/
+├── clean.hdf5              # base dataset (single source of truth)
+├── clean.labels.json       # frozen-judge labels sidecar (never inside the HDF5)
+├── failures.hdf5           # predetermined failed demonstrations (real simulation)
+├── failures.labels.json
+├── mixed_fail.hdf5         # separate file: demos copied from clean/failures
+├── mixed_fail.labels.json
+└── exports/                # derived; safe to delete and rebuild
 ```
 
-## `episode_%06d.npz`
+Variants that do not change the executed trajectories live inside the base
+file: `noise30` is `action_labels/noise30` in every demo, `subset25` is the
+filter key `mask/subset25`.
 
-| Field | Shape | Meaning |
+## Layout
+
+| Path | Content | robomimic field |
 | --- | --- | --- |
-| `initial_qpos`, `initial_qvel` | `(nq,)`, `(nv,)` | state before the first `mj_step` |
-| `initial_integration_state` | `(mj_stateSize, )` | full `mjSTATE_INTEGRATION` before the first step |
-| `ctrl` | `(steps, nu)` | control applied at each control step |
-| `qpos`, `qvel` | `(steps + 1, nq)`, `(steps + 1, nv)` | trailing state; row 0 is the initial state |
-| `seed` | scalar | task seed |
-| `model_sha256` | scalar string | `episode.model_hash(model)` |
-| `phase_id`, `phase_name` | `(steps,)` | phase index and name per step (from `ExpertStep.name`) |
-| task state fields | task-defined | whatever `Task.state()` returns and `Task.pack()` produces |
-| expert extras | `(steps, ...)` | whatever `ExpertStep.extra` carries (e.g. `tcp_target_m`, `ik_residual`) |
-| initial extras | task-defined | whatever `Task.initial_arrays()` returns (e.g. `target_xy_m`) |
+| `data.attrs["total"]` | sum of `num_samples` | official (written by `dataset_states_to_obs.py`) |
+| `data.attrs["env_args"]` | JSON `{"env_name", "type": 0, "env_type": 0, "env_kwargs": {...}}`; `env_kwargs` holds `instruction`, `control_dt_s`, `build_properties`, `asset_revisions` | official; `type`/`env_type` = 0 is outside robomimic's `EnvType` (1/2/3): robomimic can train offline but cannot build the env for rollouts |
+| `data.attrs["foundry_schema"]` | `"foundry.robomimic_hdf5.v1"` | foundry |
+| `data.attrs["foundry_meta"]` | JSON: `task`, `instruction`, `cameras`, `asset_revisions`, `mujoco_version`, `state_spec`, `state_layout`, `dimensions` `[nq, nv, nu]`, `control_dt_s`, `physics_dt_s`, `actuator_names`, `geometry_names`, `qpos_joints`, `ctrl_range`, `manifest_extras` | foundry |
+| `data.attrs["foundry_variants"]` | JSON: descriptions of `noise30` (definition, rng, clipping stats), `subset25` (selection seed, seeds), `failures`, `mixed_fail` (source files, replaced seeds) | foundry |
+| `data/demo_<i>` | one demonstration; `i` = collection order starting at 0; sorted by `int(name[5:])` | official |
+| `demo.attrs["num_samples"]` | `N` control steps | official, required by robomimic |
+| `demo.attrs["model_file"]` | `MjSpec.to_xml()` of the scene | official name; **descriptive only** (relative mesh paths, 1e-16 compile drift); exact replay rebuilds the model with `Task.build()` |
+| `demo.attrs["ep_meta"]` | JSON: `seed`, `scene`, `phase_names`, `wall_seconds`, `max_ik_residual`, `facts`, `failure_type` (failures only) | official optional attr |
+| `demo/states` | `(N, S)` float64; row `t` = `mjSTATE_INTEGRATION` **before** `actions[t]` | official name; robosuite stores `[time, qpos, qvel]`, we store the full integration state (layout below) |
+| `demo/final_state` | `(S,)` state after the last action | foundry (robomimic ignores unknown keys) |
+| `demo/actions` | `(N, nu)` float64 raw executed `ctrl` | official name; **not** normalized to `[-1, 1]` (robomimic training can use `train.action_config[...]["normalization"] = "min_max"`) |
+| `demo/action_labels/noise30` | `(N, nu)` noisy training-only labels, never executed | foundry |
+| `demo/action_labels/noise30_unclipped_noise` | `(N, nu)` raw Gaussian noise | foundry |
+| `demo/expert/phase_id`, `demo/expert/<extra>` | expert side channels (`ExpertStep.extra`, e.g. `tcp_target_m`, `ik_residual`) | foundry |
+| `mask/<key>` | demo names as `S` byte strings | official filter keys |
 
-All float arrays are `float64` and finite; `collect_episode` raises on non-finite
-values instead of dropping an episode. Fields are never labelled with task
-outcome (`success` / `failure` / `reward` / `done` / `label`).
+Not written: `rewards`, `dones` (robomimic fills zeros when missing), `obs/`,
+`next_obs/` (generated by the exporters). Task observation arrays
+(`door_angle_rad`, contacts, poses, ...) are **not stored**; they are
+regenerated by replay.
 
-## `episode_%06d.json`
+### `state_layout`
+
+`[[segment, offset, size], ...]` over the `mjtState` bits of
+`mjSTATE_INTEGRATION` (size-0 segments omitted), computed with
+`mj_stateSize` per bit. Door example:
 
 ```json
-{
-  "seed": 0,
-  "npz": "episode_000000.npz",
-  "npz_sha256": "...",
-  "facts": "episode_000000.facts.json",
-  "model_sha256": "...",
-  "scene": {"target_xy_m": [0.3, -0.1]},
-  "control_dt_s": 0.02,
-  "physics_dt_s": 0.002,
-  "steps": 740,
-  "wall_seconds": 1.0,
-  "phase_names": ["approach", "descend", "..."],
-  "integration_state_type": 0
-}
+[["TIME",0,1],["QPOS",1,9],["QVEL",10,9],["WARMSTART",19,9],["CTRL",28,7],
+ ["QFRC_APPLIED",35,9],["XFRC_APPLIED",44,144],["EQ_ACTIVE",188,1],
+ ["MOCAP_POS",189,3],["MOCAP_QUAT",192,4]]
 ```
 
-`npz_sha256` and `model_sha256` are checked by `dataset.read_episode` and
-`collect.replay_dataset_episode` before any data is trusted.
+Third-party tools can slice `qpos`/`qvel` out of `states` with it.
 
-To convert a folder to the official LeRobot `v3.0` dataset format
-(`observation.state` + `action` features, with a per-episode provenance
-manifest), see [lerobot-format.md](lerobot-format.md).
+### Labels sidecar `*.labels.json`
 
-## `manifest.json`
+```json
+{"dataset": "clean.hdf5",
+ "episodes": [{"demo": "demo_0", "seed": 0, "success": true,
+               "conditions": {...}, "values": {...}}]}
+```
 
-- `schema` — `foundry.dataset.v1`
-- `task` — task name
-- `model_sha256` — compiled-model hash of the task scene (MJB SHA-256)
-- `episodes[]` — the per-episode metadata objects above
-- `total_seconds`, `wall_seconds`
-- `actuator_names`, `geometry_names`, `qpos_joints` (`name`, `qpos_address`, `dof_address`), `ctrl_range`
-- task/robot extras (e.g. finger contact geometry ids)
+Failed demonstrations add `failure_type`. No key or attr in the HDF5 may
+contain `success`, `failure`, `reward`, `label`, `done`, `terminated`,
+`truncated` (`dataset.assert_no_task_labels` scans keys, attrs and
+`ep_meta.facts`; the `action_labels` group name is exempt).
 
-Degraded variants add provenance fields: `source_manifest_sha256`,
-`definition`, `selection_seed`, `seeds`, `variant`, `failure_fraction`,
-clipping/noise statistics (`write_noise_dataset`) etc.
+## Replay contract (`scripts/replay.py`)
 
-## Replay contract
+There are **no hashes** in the format. Instead every consumer (judge
+scoring, student loading, exporters, admission check) replays through
+`replay.replay_demo(task, build_result, demo, meta)`:
 
-`replay_dataset_episode(model, folder, entry, control_dt, threshold=1e-12)`:
-1. checks `entry["npz_sha256"]` and the compiled model hash against
-   `entry["model_sha256"]`;
-2. restores `initial_integration_state` into a fresh `MjData`;
-3. applies each saved `ctrl` for `round(control_dt / model.opt.timestep)` physics
-   steps and compares `qpos`/`qvel` against the recorded rows;
-4. accepts only if the maximum absolute error is `< threshold`.
+1. structural checks: `mujoco_version`, `task`, `asset_revisions`,
+   `state_spec`, `state_layout`, `dimensions`, state width, `control_dt_s`
+   and `physics_dt_s` must match the current `Task.build()`;
+2. `mj_setState(states[0])`, `mj_forward`;
+3. for each `t`: record `task.state`, optionally render, write
+   `actions[t]` to `ctrl`, `mj_step × round(control_dt / timestep)`,
+   `mj_forward`, compare the full integration state with `states[t + 1]`
+   (`final_state` after the last step); any error `>= 1e-12` raises
+   `ReplayError` with the step index;
+4. return the task array dict (`task.pack` + `ctrl`, `phase_id`,
+   `phase_name`, `initial_*`, `seed`, expert extras, `task.initial_arrays`) —
+   the same keys and values the old npz files held, so task hooks and frozen
+   judges are unchanged.
 
-The threshold is a same-machine determinism bound, not a task quality metric.
+The per-step comparison replaces the old model hash: if the assets or build
+code change, replay fails within a few steps. `replay_demo(..., actions=...)`
+replays externally supplied actions (e.g. float32 from LeRobot) without the
+strict comparison and reports the max `qpos` deviation instead.
+
+## Writing and reading
+
+```python
+from collect import collect_dataset                  # writes clean.hdf5
+from dataset import read_meta, list_demos, read_demo  # metadata / demos
+from replay import replay_file, verify_dataset_replay
+from degrade import write_noise_labels, write_subset_mask, mix_failed_dataset
+```
+
+`Task.instruction` is required: `collect_dataset` raises `ValueError`
+for an empty instruction and the exporters refuse a file without one.
+Files are written with `track_order=True` and gzip+shuffle.
+
+For exports see [lerobot-format.md](lerobot-format.md) and
+[robomimic-export.md](robomimic-export.md).

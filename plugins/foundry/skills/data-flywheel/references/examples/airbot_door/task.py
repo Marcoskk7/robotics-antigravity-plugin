@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,7 +28,7 @@ for _relative in ("airbot-play-g2/scripts", "data-flywheel/scripts", "asset-inta
     sys.path.insert(0, _path)
 
 from airbot_robot import Robot, robot_spec  # noqa: E402
-from episode import model_hash  # noqa: E402
+from airbot_mjcf import MANIFEST as AIRBOT_MANIFEST  # noqa: E402
 from frozen_judge import load_frozen_judge  # noqa: E402
 from robosuite_assets import ROBOSUITE_REVISION, fetch_robosuite_asset  # noqa: E402
 from task import ExpertStep, Task  # noqa: E402
@@ -59,6 +60,12 @@ MISS_HANDLE_OFFSET_M = 0.06
 CONTROL_DT = 0.02
 STEPS = 560
 FAILURE_TYPES = ("miss_handle", "never_close", "partial_open")
+INSTRUCTION = "pull the door open by its handle"
+CAMERAS = ("scene_cam", "wrist_cam")
+# Fixed third-person camera: left-front-above, looking at [0.38, 0.05, 0.18].
+SCENE_CAM_POS = (-0.45, -0.75, 0.95)
+SCENE_CAM_XYAXES = (0.694, -0.72, 0.0, 0.3999, 0.3855, 0.8316)
+SCENE_CAM_FOVY = 50.0
 PHASE_DURATIONS = (
     ("approach_q", 2.0),
     ("insert", 1.0),
@@ -140,6 +147,15 @@ def _door_spec(asset_xml: Path) -> mujoco.MjSpec:
     return spec
 
 
+def airbot_revision() -> str:
+    """AIRBOT asset revision as resolved by ``airbot_mjcf.resolve_airbot_xml``."""
+    return os.environ.get("FOUNDRY_ASSET_REVISION") or json.loads(AIRBOT_MANIFEST.read_text())["revision"]
+
+
+def asset_revisions() -> dict[str, str]:
+    return {"airbot_play_g2": airbot_revision(), "robosuite": ROBOSUITE_REVISION}
+
+
 def resolve_arena_xml() -> Path:
     path = fetch_robosuite_asset(ARENA_RELATIVE_PATH)
     if not path.is_file():
@@ -147,7 +163,7 @@ def resolve_arena_xml() -> Path:
     return path
 
 
-def _build_model(asset_xml: Path) -> tuple[Any, Robot, dict[str, Any], str]:
+def _build_model(asset_xml: Path) -> tuple[Any, Robot, dict[str, Any]]:
     spec = robot_spec()
     spec.option.timestep = 0.002
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
@@ -156,6 +172,12 @@ def _build_model(asset_xml: Path) -> tuple[Any, Robot, dict[str, Any], str]:
     arena_xml = resolve_arena_xml()
     arena_frame = spec.worldbody.add_frame(pos=list(ARENA_OFFSET))
     spec.attach(mujoco.MjSpec.from_file(str(arena_xml)), prefix="arena/", frame=arena_frame)
+    spec.worldbody.add_camera(
+        name="scene_cam",
+        pos=list(SCENE_CAM_POS),
+        xyaxes=list(SCENE_CAM_XYAXES),
+        fovy=SCENE_CAM_FOVY,
+    )
     anchor = spec.worldbody.add_body(name="door_anchor", mocap=True)
     spec.attach(_door_spec(asset_xml), prefix="asset/", frame=anchor.add_frame())
     model = spec.compile()
@@ -168,8 +190,9 @@ def _build_model(asset_xml: Path) -> tuple[Any, Robot, dict[str, Any], str]:
         "arena_relative_path": ARENA_RELATIVE_PATH,
         "hinge_range_rad": [0.0, HINGE_RANGE_RAD],
         "door_anchor_z_m": DOOR_ANCHOR_Z,
+        "model_xml": spec.to_xml(),
     }
-    return model, Robot(model), properties, model_hash(model)
+    return model, Robot(model), properties
 
 
 def _validate_scene_model(model: Any) -> None:
@@ -674,6 +697,7 @@ def make_task(
 
     return Task(
         name=name,
+        instruction=INSTRUCTION,
         control_dt=CONTROL_DT,
         build=build,
         initialize=initialize,
@@ -683,6 +707,8 @@ def make_task(
         facts=_facts,
         initial_arrays=_initial_arrays,
         manifest_extras=_manifest_extras,
+        cameras=CAMERAS,
+        asset_revisions=asset_revisions(),
     )
 
 

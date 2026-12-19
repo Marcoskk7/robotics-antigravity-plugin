@@ -1,9 +1,8 @@
-"""Clean collection, replay admission, labels and degradation datasets."""
+"""Clean collection, replay admission, labels and degradation datasets (HDF5)."""
 
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
 import tempfile
 from collections import Counter
@@ -13,10 +12,20 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 import closed_loop_common as common
-from collect import collect_dataset, replay_dataset_episode
-from dataset import copy_episode, read_episode, sha256, write_json
-from degrade import mix_failed_dataset, write_noise_dataset, write_subset_dataset
+from collect import collect_dataset
+from dataset import assert_no_task_labels as _scan_labels
+from dataset import copy_demos, list_demos, read_meta, write_json
+from degrade import mix_failed_dataset, write_noise_labels, write_subset_mask
+from replay import ReplayError, replay_file
 from task import Task
+
+BuildResult = tuple[Any, Any, dict[str, Any]]
+
+
+def labels_path(path: Path) -> Path:
+    """``clean.hdf5`` -> ``clean.labels.json`` (judge labels sidecar)."""
+    path = Path(path)
+    return path.with_name(path.stem + ".labels.json")
 
 
 def bind_failure_expert(task: Task, can_task_module: Any, failure_type: str) -> Task:
@@ -39,40 +48,6 @@ def bind_failure_expert(task: Task, can_task_module: Any, failure_type: str) -> 
     return dataclasses.replace(task, expert=expert)
 
 
-def verify_replay(
-    model: Any,
-    folder: Path,
-    manifest: Mapping[str, Any],
-    control_dt: float,
-    *,
-    label: str = "dataset",
-) -> dict[str, Any]:
-    entries = list(manifest["episodes"])
-    if not entries:
-        raise ValueError(f"{label}: no episodes to replay")
-    accepted = 0
-    max_error = 0.0
-    for entry in entries:
-        result = replay_dataset_episode(model, Path(folder), entry, control_dt)
-        if not result.get("accepted"):
-            raise RuntimeError(f"{label}: replay rejected seed={entry['seed']}: {result}")
-        error = result.get("max_error")
-        if error is None or not math.isfinite(float(error)):
-            raise RuntimeError(
-                f"{label}: replay accepted without finite max_error for seed "
-                f"{entry['seed']}: {result}"
-            )
-        max_error = max(max_error, float(error))
-        accepted += 1
-    return {
-        "episodes": len(entries),
-        "accepted": accepted,
-        "rejected": len(entries) - accepted,
-        "pass_rate": accepted / len(entries),
-        "max_error": max_error,
-    }
-
-
 def _check_episode_target(arrays: Mapping[str, Any], entry: Mapping[str, Any]) -> None:
     if (
         "target_xy_m" not in arrays
@@ -84,27 +59,20 @@ def _check_episode_target(arrays: Mapping[str, Any], entry: Mapping[str, Any]) -
         np.asarray(arrays["target_xy_m"], dtype=np.float64),
         np.asarray(entry["scene"]["target_xy_m"], dtype=np.float64),
     ):
-        raise ValueError(f"episode target_xy_m does not match manifest scene: seed={entry.get('seed')}")
+        raise ValueError(f"episode target_xy_m does not match recorded scene: seed={entry.get('seed')}")
 
 
-def score_episode(
-    folder: Path,
-    entry: Mapping[str, Any],
-    manifest: Mapping[str, Any],
-    scorer: Callable[..., Mapping[str, Any]],
+def _verdict_label(
+    entry: Mapping[str, Any], verdict: Mapping[str, Any]
 ) -> dict[str, Any]:
-    arrays = read_episode(folder, entry)
-    _check_episode_target(arrays, entry)
-    verdict = scorer(arrays, manifest["geometry_names"], entry["scene"])
     if not {"success", "conditions", "values"} <= set(verdict):
         raise ValueError(f"unexpected judge verdict keys: {sorted(verdict)}")
     success = verdict["success"]
     if not isinstance(success, (bool, np.bool_)):
         raise ValueError(f"judge success must be boolean: seed={entry.get('seed')}")
     label = {
+        "demo": entry["demo"],
         "seed": int(entry["seed"]),
-        "npz": entry["npz"],
-        "npz_sha256": entry["npz_sha256"],
         "success": bool(success),
         "conditions": dict(verdict["conditions"]),
         "values": dict(verdict["values"]),
@@ -114,63 +82,95 @@ def score_episode(
     return label
 
 
-def write_dataset_labels(
-    folder: Path,
-    manifest: Mapping[str, Any],
+def replay_and_score(
+    task: Task,
+    build_result: BuildResult,
+    path: Path,
+    meta: Mapping[str, Any],
     scorer: Callable[..., Mapping[str, Any]],
-    judge_hashes: Mapping[str, str],
-) -> dict[str, Any]:
-    entries = list(manifest["episodes"])
+    *,
+    label: str = "dataset",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Replay every demo exactly and score the replayed arrays with the frozen judge.
+
+    Any replay rejection raises. Returns ``(labels, replay_summary)``.
+    """
+    entries = list(meta["episodes"])
     if not entries:
-        raise ValueError(f"{folder}: no episodes to label")
-    labels = [score_episode(folder, entry, manifest, scorer) for entry in entries]
-    labels_path = Path(folder) / "labels.json"
-    write_json(labels_path, {"judge_sha256": dict(judge_hashes), "episodes": labels})
+        raise ValueError(f"{label}: no episodes to replay")
+    labels, max_error = [], 0.0
+    for entry in entries:
+        try:
+            arrays, report, _ = replay_file(task, build_result, path, entry["demo"], meta)
+        except ReplayError as exc:
+            raise RuntimeError(f"{label}: replay rejected seed={entry['seed']}: {exc}") from exc
+        error = report["max_error"]
+        if not math.isfinite(float(error)):
+            raise RuntimeError(f"{label}: replay accepted without finite max_error: seed={entry['seed']}")
+        max_error = max(max_error, float(error))
+        _check_episode_target(arrays, entry)
+        labels.append(_verdict_label(entry, scorer(arrays, meta["geometry_names"], entry["scene"])))
+    summary = {
+        "episodes": len(entries),
+        "accepted": len(entries),
+        "rejected": 0,
+        "pass_rate": 1.0,
+        "max_error": max_error,
+    }
+    return labels, summary
+
+
+def _label_summary(path: Path, labels: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     successes = sum(1 for label in labels if label["success"])
     return {
         "episodes": len(labels),
         "successes": successes,
         "failures": len(labels) - successes,
         "success_rate": successes / len(labels),
-        "labels_path": str(labels_path),
-        "labels_sha256": sha256(labels_path),
+        "labels_path": str(labels_path(path)),
     }
 
 
-def assert_no_task_labels(folder: Path, manifest: Mapping[str, Any]) -> None:
-    folder = Path(folder)
-    forbidden = tuple(name.casefold() for name in common.FORBIDDEN_LABEL_KEYS)
-    for entry in manifest["episodes"]:
-        npz_path = folder / entry["npz"]
-        with np.load(npz_path, allow_pickle=False) as archive:
-            keys = list(archive.files)
-        for key in keys:
-            if any(token in key.casefold() for token in forbidden):
-                raise ValueError(f"task label leaked into episode arrays: {npz_path}:{key}")
-        facts_path = folder / entry["facts"]
-        facts = json.loads(facts_path.read_text())
-        if not isinstance(facts, dict):
-            raise ValueError(f"facts must be a JSON object: {facts_path}")
-        for key in facts:
-            if any(token in key.casefold() for token in forbidden):
-                raise ValueError(f"task label leaked into episode facts: {facts_path}:{key}")
+def write_labels(path: Path, labels: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    write_json(labels_path(path), {"dataset": Path(path).name, "episodes": list(labels)})
+    return _label_summary(path, labels)
+
+
+def label_dataset(
+    task: Task,
+    build_result: BuildResult,
+    path: Path,
+    scorer: Callable[..., Mapping[str, Any]],
+    *,
+    label: str = "dataset",
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Replay-admit + score ``path``; write its labels sidecar.
+
+    Returns ``(meta, label_summary, replay_summary)``.
+    """
+    meta = read_meta(path)
+    labels, replay_summary = replay_and_score(task, build_result, path, meta, scorer, label=label)
+    return meta, write_labels(path, labels), replay_summary
+
+
+def assert_no_task_labels(path: Path) -> None:
+    _scan_labels(path, common.FORBIDDEN_LABEL_KEYS)
 
 
 def collect_clean_dataset(
     task: Task,
     train_seeds: Sequence[int],
-    clean_dir: Path,
-    build_result: tuple[Any, Any, dict[str, Any], str],
+    clean_path: Path,
+    build_result: BuildResult,
     *,
     progress: bool = True,
 ) -> dict[str, Any]:
-    manifest = collect_dataset(
-        task, train_seeds, clean_dir, build_result=build_result, progress=progress
-    )
-    seeds = [int(entry["seed"]) for entry in manifest["episodes"]]
+    collect_dataset(task, train_seeds, clean_path, build_result=build_result, progress=progress)
+    meta = read_meta(clean_path)
+    seeds = [int(entry["seed"]) for entry in meta["episodes"]]
     if seeds != [int(seed) for seed in train_seeds]:
-        raise ValueError("clean manifest episode seeds do not match train_seeds order")
-    return manifest
+        raise ValueError("clean demo seeds do not match train_seeds order")
+    return meta
 
 
 def _validate_failure_plan(
@@ -193,122 +193,66 @@ def _collect_failure_candidates(
     task: Task,
     can_task_module: Any,
     plan: Sequence[tuple[int, str]],
-    clean_manifest: Mapping[str, Any],
+    clean_meta: Mapping[str, Any],
     candidate_root: Path,
-    build_result: tuple[Any, Any, dict[str, Any], str],
-) -> dict[int, tuple[str, Path, Mapping[str, Any]]]:
-    candidates: dict[int, tuple[str, Path, Mapping[str, Any]]] = {}
-    kind_order = list(dict.fromkeys(kind for _, kind in plan))
-    for kind in kind_order:
-        kind_seeds = [seed for seed, item_kind in plan if item_kind == kind]
-        kind_task = bind_failure_expert(task, can_task_module, kind)
-        kind_dir = candidate_root / kind
-        kind_manifest = collect_dataset(
-            kind_task, kind_seeds, kind_dir, build_result=build_result, progress=False
-        )
-        if [int(entry["seed"]) for entry in kind_manifest["episodes"]] != kind_seeds:
-            raise ValueError(f"failure candidates for {kind} do not match the planned seeds")
-        if kind_manifest["model_sha256"] != clean_manifest["model_sha256"]:
-            raise ValueError(f"failure candidates for {kind} used a different model hash")
-        for entry in kind_manifest["episodes"]:
-            seed = int(entry["seed"])
-            if seed in candidates:
-                raise ValueError(f"duplicate failure candidate seed: {seed}")
-            candidates[seed] = (kind, kind_dir, entry)
-    return candidates
-
-
-def _admit_failure_candidate(
-    seed: int,
-    kind: str,
-    candidates: Mapping[int, tuple[str, Path, Mapping[str, Any]]],
-    clean_manifest: Mapping[str, Any],
+    build_result: BuildResult,
     scorer: Callable[..., Mapping[str, Any]],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    if seed not in candidates:
-        raise RuntimeError(f"missing failure candidate for seed {seed}")
-    candidate_kind, candidate_dir, candidate_entry = candidates[seed]
-    if candidate_kind != kind:
-        raise ValueError(f"failure type mismatch for seed {seed}")
-    entry = dict(candidate_entry, failure_type=kind)
-    label = score_episode(candidate_dir, entry, clean_manifest, scorer)
-    if label["success"]:
-        raise ValueError(
-            f"predetermined failure candidate was judged successful; refusing to mix: "
-            f"seed={seed}, failure_type={kind}"
+) -> dict[int, tuple[Path, dict[str, Any]]]:
+    """Collect, replay-admit and score candidates; returns ``seed -> (file, label)``."""
+    candidates: dict[int, tuple[Path, dict[str, Any]]] = {}
+    for kind in dict.fromkeys(kind for _, kind in plan):
+        kind_seeds = [seed for seed, item_kind in plan if item_kind == kind]
+        kind_path = candidate_root / f"{kind}.hdf5"
+        collect_dataset(
+            bind_failure_expert(task, can_task_module, kind), kind_seeds, kind_path,
+            build_result=build_result, ep_extra={"failure_type": kind},
         )
-    meta_path = candidate_dir / f"episode_{seed:06d}.json"
-    meta = json.loads(meta_path.read_text())
-    meta["failure_type"] = kind
-    return label, meta
+        kind_meta = read_meta(kind_path)
+        if [int(entry["seed"]) for entry in kind_meta["episodes"]] != kind_seeds:
+            raise ValueError(f"failure candidates for {kind} do not match the planned seeds")
+        if kind_meta["asset_revisions"] != clean_meta["asset_revisions"]:
+            raise ValueError(f"failure candidates for {kind} used different asset revisions")
+        labels, _ = replay_and_score(task, build_result, kind_path, kind_meta, scorer, label=kind)
+        for label in labels:
+            if label["seed"] in candidates:
+                raise ValueError(f"duplicate failure candidate seed: {label['seed']}")
+            candidates[label["seed"]] = (kind_path, label)
+    return candidates
 
 
 def _admit_failure_candidates(
     plan: Sequence[tuple[int, str]],
-    candidates: Mapping[int, tuple[str, Path, Mapping[str, Any]]],
-    clean_manifest: Mapping[str, Any],
-    scorer: Callable[..., Mapping[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[int, dict[str, Any]]]:
-    failed_labels: list[dict[str, Any]] = []
-    failure_metas: dict[int, dict[str, Any]] = {}
-    for seed, kind in plan:
-        label, meta = _admit_failure_candidate(seed, kind, candidates, clean_manifest, scorer)
-        failed_labels.append(label)
-        failure_metas[seed] = meta
-    return failed_labels, failure_metas
-
-
-def _copy_failure_episodes(
-    plan: Sequence[tuple[int, str]],
-    candidates: Mapping[int, tuple[str, Path, Mapping[str, Any]]],
-    failure_metas: Mapping[int, dict[str, Any]],
-    failures_dir: Path,
+    candidates: Mapping[int, tuple[Path, Mapping[str, Any]]],
 ) -> list[dict[str, Any]]:
-    failed_entries = []
+    admitted = []
     for seed, kind in plan:
-        _, candidate_dir, candidate_entry = candidates[seed]
-        copy_episode(candidate_dir, failures_dir, candidate_entry)
-        write_json(failures_dir / f"episode_{seed:06d}.json", failure_metas[seed])
-        failed_entries.append(dict(candidate_entry, failure_type=kind))
-    return failed_entries
+        if seed not in candidates:
+            raise RuntimeError(f"missing failure candidate for seed {seed}")
+        label = dict(candidates[seed][1])
+        if label.get("failure_type") != kind:
+            raise ValueError(f"failure type mismatch for seed {seed}")
+        if label["success"]:
+            raise ValueError(
+                f"predetermined failure candidate was judged successful; refusing to mix: "
+                f"seed={seed}, failure_type={kind}"
+            )
+        admitted.append(label)
+    return admitted
 
 
-def _failures_manifest(
-    clean_manifest: Mapping[str, Any],
-    clean_manifest_hash: str,
-    plan: Sequence[tuple[int, str]],
-    failed_entries: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    common_fields = {
-        k: v for k, v in clean_manifest.items() if k not in ("episodes", "total_seconds")
-    }
-    return dict(
-        common_fields,
-        episodes=list(failed_entries),
-        selection_seed=common.MIX_SEED,
-        mix_seed=common.MIX_SEED,
-        failure_types=list(common.FAILURE_TYPES),
-        failure_seeds=[int(seed) for seed, _ in plan],
-        failure_type_counts=dict(Counter(kind for _, kind in plan)),
-        definition=(
+def _failures_variant(plan: Sequence[tuple[int, str]]) -> dict[str, Any]:
+    return {
+        "kind": "failures",
+        "selection_seed": common.MIX_SEED,
+        "mix_seed": common.MIX_SEED,
+        "failure_types": list(common.FAILURE_TYPES),
+        "failure_seeds": [int(seed) for seed, _ in plan],
+        "failure_type_counts": dict(Counter(kind for _, kind in plan)),
+        "definition": (
             "fixed failure seeds and types from the training seed permutation; "
             "real simulated failures only"
         ),
-        source_clean_manifest_sha256=clean_manifest_hash,
-    )
-
-
-def _failure_label_summary(
-    failures_dir: Path, failed_labels: Sequence[Mapping[str, Any]]
-) -> dict[str, Any]:
-    successes = sum(1 for label in failed_labels if label["success"])
-    return {
-        "episodes": len(failed_labels),
-        "successes": successes,
-        "failures": len(failed_labels) - successes,
-        "success_rate": successes / len(failed_labels),
-        "labels_path": str(failures_dir / "labels.json"),
-        "labels_sha256": sha256(failures_dir / "labels.json"),
+        "source_files": {"clean": "clean.hdf5"},
     }
 
 
@@ -316,13 +260,12 @@ def build_failures_dataset(
     task: Task,
     can_task_module: Any,
     train_seeds: Sequence[int],
-    clean_dir: Path,
-    clean_manifest: Mapping[str, Any],
-    failures_dir: Path,
+    clean_path: Path,
+    clean_meta: Mapping[str, Any],
+    failures_path: Path,
     output_dir: Path,
-    build_result: tuple[Any, Any, dict[str, Any], str],
+    build_result: BuildResult,
     scorer: Callable[..., Mapping[str, Any]],
-    judge_hashes: Mapping[str, str],
     *,
     plan: Sequence[tuple[int, str]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -331,69 +274,69 @@ def build_failures_dataset(
     )
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    failures_dir = Path(failures_dir)
-    clean_manifest_hash = sha256(Path(clean_dir) / "manifest.json")
-
     with tempfile.TemporaryDirectory(dir=output_dir, prefix="failure_candidates_") as temp:
         candidates = _collect_failure_candidates(
-            task, can_task_module, plan, clean_manifest, Path(temp), build_result
+            task, can_task_module, plan, clean_meta, Path(temp), build_result, scorer
         )
-        # Validate every candidate before copying any file into failures_dir.
-        failed_labels, failure_metas = _admit_failure_candidates(
-            plan, candidates, clean_manifest, scorer
+        # Validate every candidate before writing failures_path.
+        _admit_failure_candidates(plan, candidates)
+        copy_demos(
+            failures_path,
+            [(candidates[seed][0], candidates[seed][1]["demo"]) for seed, _ in plan],
+            template=clean_path,
+            variants={"failures": _failures_variant(plan)},
         )
-        failures_dir.mkdir(parents=True, exist_ok=True)
-        failed_entries = _copy_failure_episodes(
-            plan, candidates, failure_metas, failures_dir
-        )
-
-    failures_manifest = _failures_manifest(
-        clean_manifest, clean_manifest_hash, plan, failed_entries
+    failures_meta, label_summary, replay_summary = label_dataset(
+        task, build_result, failures_path, scorer, label="failures"
     )
-    write_json(failures_dir / "manifest.json", failures_manifest)
-    write_json(
-        failures_dir / "labels.json",
-        {"judge_sha256": dict(judge_hashes), "episodes": failed_labels},
-    )
-    replay_summary = verify_replay(
-        build_result[0], failures_dir, failures_manifest, task.control_dt, label="failures"
-    )
-    label_summary = _failure_label_summary(failures_dir, failed_labels)
-    return failures_manifest, label_summary, replay_summary
+    if label_summary["successes"]:
+        raise ValueError("failures dataset contains judged successes after copying")
+    return failures_meta, label_summary, replay_summary
 
 
 def build_mixed_dataset(
-    clean_dir: Path,
-    failures_dir: Path,
-    mixed_dir: Path,
+    task: Task,
+    build_result: BuildResult,
+    clean_path: Path,
+    failures_path: Path,
+    mixed_path: Path,
     scorer: Callable[..., Mapping[str, Any]],
-    judge_hashes: Mapping[str, str],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    mixed_manifest = mix_failed_dataset(clean_dir, failures_dir, mixed_dir)
-    label_summary = write_dataset_labels(mixed_dir, mixed_manifest, scorer, judge_hashes)
-    return mixed_manifest, label_summary
+    mix_failed_dataset(clean_path, failures_path, mixed_path)
+    mixed_meta, label_summary, _ = label_dataset(
+        task, build_result, mixed_path, scorer, label="mixed_fail"
+    )
+    return mixed_meta, label_summary
 
 
-def dataset_manifest_info(folder: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "episodes": len(manifest["episodes"]),
-        "manifest_sha256": sha256(Path(folder) / "manifest.json"),
-    }
+def dataset_file_info(
+    path: Path,
+    meta: Mapping[str, Any],
+    *,
+    filter_key: str | None = None,
+    action_label: str | None = None,
+) -> dict[str, Any]:
+    episodes = len(list_demos(path, filter_key)) if filter_key is not None else len(meta["episodes"])
+    info: dict[str, Any] = {"file": Path(path).name, "episodes": episodes}
+    if filter_key is not None:
+        info["filter_key"] = filter_key
+    if action_label is not None:
+        info["action_label"] = action_label
+    return info
 
 
-def build_noise30_dataset(clean_dir: Path, noise30_dir: Path) -> dict[str, Any]:
-    return write_noise_dataset(
-        clean_dir,
-        noise30_dir,
+def build_noise30_labels(clean_path: Path) -> dict[str, Any]:
+    return write_noise_labels(
+        clean_path,
         fraction=common.NOISE_FRACTION,
         rng_tag=common.NOISE_RNG_TAG,
+        variant="noise30",
     )
 
 
-def build_subset25_dataset(clean_dir: Path, subset25_dir: Path) -> dict[str, Any]:
-    return write_subset_dataset(
-        clean_dir,
-        subset25_dir,
+def build_subset25_mask(clean_path: Path) -> dict[str, Any]:
+    return write_subset_mask(
+        clean_path,
         count=common.SUBSET_COUNT,
         selection_seed=common.SUBSET_SELECTION_SEED,
         variant="subset25",

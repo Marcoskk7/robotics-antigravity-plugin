@@ -1,108 +1,53 @@
-"""Export a ``foundry.dataset.v1`` folder to a local LeRobot v3.0 dataset."""
+"""Export a ``foundry.robomimic_hdf5.v1`` dataset to a local LeRobot v3.0 dataset.
+
+Every demo is re-simulated with ``replay.replay_demo`` (exact, stepwise
+checked) and the task cameras are rendered during that same replay. The
+LeRobot dataset gets:
+
+* ``observation.state`` / ``action`` (float32) from ``obs_fn`` / ``act_fn``;
+* ``observation.images.<camera>`` video features (default: the task's
+  declared cameras, 224x224);
+* the natural-language ``instruction`` as each frame's ``task``;
+* side files under ``meta/`` that LeRobot does not read:
+  ``foundry_manifest.json`` (provenance + per-episode demo/seed list) and,
+  when a labels sidecar is given, ``foundry_labels.json``.
+
+The source HDF5 is never modified. No rewards/dones, no action normalization.
+"""
 
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import math
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import mujoco
 import numpy as np
 from lerobot.datasets.dataset_metadata import CODEBASE_VERSION
 from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
-from dataset import read_episode, read_manifest, sha256, write_json
+from dataset import ACTION_LABELS, list_demos, read_meta, write_json
+from replay import CameraRecorder, camera_info, generic_state_obs, raw_actions, replay_file
+from task import Task
 
-PROVENANCE_SCHEMA = "foundry.lerobot_export.v1"
-SOURCE_SCHEMA = "foundry.dataset.v1"
+PROVENANCE_SCHEMA = "foundry.lerobot_export.v2"
 DEFAULT_REPO_ID = "foundry/dataset"
-_SCRIPT_PATH = Path(__file__).resolve()
-
-
-def _load_manifest(folder: Path) -> tuple[dict[str, Any], str]:
-    manifest_path = folder / "manifest.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"missing foundry manifest: {manifest_path}")
-    digest = sha256(manifest_path)
-    manifest = read_manifest(folder)
-    if not isinstance(manifest, dict):
-        raise ValueError("manifest must be a JSON object")
-    if manifest.get("schema") != SOURCE_SCHEMA:
-        raise ValueError(
-            f"unsupported dataset schema: {manifest.get('schema')!r} "
-            f"(expected {SOURCE_SCHEMA!r})"
-        )
-    for key in ("task", "model_sha256"):
-        value = manifest.get(key)
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"manifest missing non-empty {key!r}")
-    episodes = manifest.get("episodes")
-    if not isinstance(episodes, list) or not episodes:
-        raise ValueError("manifest must contain a non-empty 'episodes' list")
-    return manifest, digest
-
-
-def _validate_manifest(manifest: Mapping[str, Any]) -> tuple[float, int]:
-    episodes = manifest["episodes"]
-    seen_seeds: set[int] = set()
-    timing: list[float] = []
-    for index, entry in enumerate(episodes):
-        if not isinstance(entry, dict):
-            raise ValueError(f"episode {index} metadata must be an object")
-        seed = entry.get("seed")
-        if not isinstance(seed, int) or isinstance(seed, bool):
-            raise ValueError(f"episode {index} has invalid seed: {seed!r}")
-        if seed in seen_seeds:
-            raise ValueError(f"duplicate episode seed: {seed}")
-        seen_seeds.add(seed)
-        for key in ("npz", "npz_sha256", "model_sha256"):
-            if not isinstance(entry.get(key), str) or not entry[key]:
-                raise ValueError(f"episode {seed} missing non-empty {key!r}")
-        if entry["model_sha256"] != manifest["model_sha256"]:
-            raise ValueError(
-                f"episode {seed} model_sha256 does not match manifest model_sha256"
-            )
-        dt = entry.get("control_dt_s")
-        if (
-            not isinstance(dt, (int, float))
-            or isinstance(dt, bool)
-            or not math.isfinite(dt)
-            or dt <= 0
-        ):
-            raise ValueError(f"episode {seed} has invalid control_dt_s: {dt!r}")
-        timing.append(float(dt))
-    control_dt_s = timing[0]
-    for index, dt in enumerate(timing[1:], 1):
-        if not math.isclose(dt, control_dt_s, rel_tol=0.0, abs_tol=1e-12):
-            raise ValueError(
-                f"inconsistent control_dt_s/fps: episode 0 has {control_dt_s}, "
-                f"episode {index} has {dt}"
-            )
-    raw_fps = 1.0 / control_dt_s
-    fps = round(raw_fps)
-    if fps <= 0 or not math.isclose(raw_fps, fps, rel_tol=0.0, abs_tol=1e-9):
-        raise ValueError(
-            f"control_dt_s={control_dt_s} gives non-integer fps={raw_fps}; "
-            "LeRobot requires a positive integer fps"
-        )
-    return control_dt_s, int(fps)
+DEFAULT_IMAGE_SIZE = (224, 224)
+ArrayFn = Callable[[dict[str, np.ndarray], Mapping[str, Any]], np.ndarray]
 
 
 def _as_float32_matrix(value: Any, label: str) -> np.ndarray:
     array = np.asarray(value)
     if array.ndim != 2:
-        raise ValueError(
-            f"{label} must be a 2D (frames, dim) array, got shape {array.shape}"
-        )
+        raise ValueError(f"{label} must be a 2D (frames, dim) array, got shape {array.shape}")
     if array.shape[0] == 0 or array.shape[1] == 0:
         raise ValueError(f"{label} must be non-empty, got shape {array.shape}")
-    if not (
-        np.issubdtype(array.dtype, np.floating)
-        or np.issubdtype(array.dtype, np.integer)
-    ):
+    if not (np.issubdtype(array.dtype, np.floating) or np.issubdtype(array.dtype, np.integer)):
         raise ValueError(f"{label} must be numeric, got dtype {array.dtype}")
     values = array.astype(np.float32)
     if not np.isfinite(values).all():
@@ -110,150 +55,245 @@ def _as_float32_matrix(value: Any, label: str) -> np.ndarray:
     return values
 
 
-def _load_episode_arrays(
-    folder: Path,
-    manifest: Mapping[str, Any],
-    obs_fn: Callable[[dict[str, np.ndarray], Mapping[str, Any]], np.ndarray],
-    act_fn: Callable[[dict[str, np.ndarray], Mapping[str, Any]], np.ndarray],
-) -> tuple[list[dict[str, Any]], int, int]:
-    records: list[dict[str, Any]] = []
-    obs_dim: int | None = None
-    act_dim: int | None = None
-    for entry in manifest["episodes"]:
-        seed = int(entry["seed"])
-        arrays = read_episode(folder, entry)
-        obs = _as_float32_matrix(
-            obs_fn(arrays, manifest), f"episode {seed} observation"
-        )
-        act = _as_float32_matrix(
-            act_fn(arrays, manifest), f"episode {seed} action"
-        )
-        if len(obs) != len(act):
-            raise ValueError(
-                f"episode {seed}: observation length {len(obs)} does not match "
-                f"action length {len(act)}"
-            )
-        if obs_dim is None:
-            obs_dim, act_dim = obs.shape[1], act.shape[1]
-        if obs.shape[1] != obs_dim:
-            raise ValueError(
-                f"episode {seed}: observation dimension {obs.shape[1]} does not "
-                f"match episode 0 dimension {obs_dim}"
-            )
-        if act.shape[1] != act_dim:
-            raise ValueError(
-                f"episode {seed}: action dimension {act.shape[1]} does not "
-                f"match episode 0 dimension {act_dim}"
-            )
-        records.append({"entry": entry, "obs": obs, "act": act})
-    assert obs_dim is not None and act_dim is not None
-    return records, obs_dim, act_dim
-
-
-def _resolve_judge_hashes(
-    judge_hashes: Mapping[str, str] | None, manifest: Mapping[str, Any]
-) -> dict[str, str] | None:
-    if judge_hashes is None:
-        value = manifest.get("judge_hashes")
-        if value is None:
-            return None
-        if not isinstance(value, dict) or not all(
-            isinstance(k, str) and isinstance(v, str) for k, v in value.items()
-        ):
-            raise ValueError("manifest judge_hashes must map names to sha256 strings")
-        return dict(value)
-    if not isinstance(judge_hashes, Mapping) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in judge_hashes.items()
+def _fps(meta: Mapping[str, Any]) -> tuple[float, int]:
+    control_dt_s = meta.get("control_dt_s")
+    if not isinstance(control_dt_s, (int, float)) or isinstance(control_dt_s, bool) or not (
+        math.isfinite(control_dt_s) and control_dt_s > 0
     ):
-        raise ValueError("judge_hashes must map file names to sha256 strings")
-    return dict(judge_hashes)
+        raise ValueError(f"invalid control_dt_s: {control_dt_s!r}")
+    raw_fps = 1.0 / control_dt_s
+    fps = round(raw_fps)
+    if fps <= 0 or not math.isclose(raw_fps, fps, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError(
+            f"control_dt_s={control_dt_s} gives non-integer fps={raw_fps}; "
+            "LeRobot requires a positive integer fps"
+        )
+    return float(control_dt_s), int(fps)
+
+
+def _instruction(meta: Mapping[str, Any]) -> str:
+    value = meta.get("instruction")
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("source dataset has no foundry_meta.instruction; refusing to export")
+    return value
+
+
+def _load_labels(path: Path | None, names: Sequence[str]) -> dict[str, dict[str, Any]] | None:
+    if path is None:
+        return None
+    entries = json.loads(Path(path).read_text())["episodes"]
+    by_demo = {entry["demo"]: entry for entry in entries}
+    missing = [name for name in names if name not in by_demo]
+    if missing:
+        raise ValueError(f"labels sidecar has no entry for demos {missing[:5]}")
+    return by_demo
+
+
+def _episode_record(
+    task: Task,
+    build_result: tuple[Any, Any, dict[str, Any]],
+    path: Path,
+    name: str,
+    meta: Mapping[str, Any],
+    obs_fn: ArrayFn,
+    act_fn: ArrayFn,
+    action_label: str | None,
+    recorder: CameraRecorder | None,
+) -> dict[str, Any]:
+    arrays, _, demo = replay_file(task, build_result, path, name, meta, render=recorder)
+    seed = int(demo["ep_meta"]["seed"])
+    obs = _as_float32_matrix(obs_fn(arrays, meta), f"episode {seed} observation")
+    if action_label is not None:
+        arrays = dict(arrays, ctrl=demo[ACTION_LABELS][action_label])
+    act = _as_float32_matrix(act_fn(arrays, meta), f"episode {seed} action")
+    if len(obs) != len(act):
+        raise ValueError(
+            f"episode {seed}: observation length {len(obs)} does not match action length {len(act)}"
+        )
+    images = recorder.take() if recorder is not None else {}
+    for camera, frames in images.items():
+        if len(frames) != len(obs):
+            raise ValueError(f"episode {seed}: {camera} has {len(frames)} frames for {len(obs)} steps")
+    return {"demo": name, "seed": seed, "obs": obs, "act": act, "images": images}
+
+
+def _features(obs_dim: int, act_dim: int, cameras: Sequence[str], size: tuple[int, int]) -> dict[str, Any]:
+    features: dict[str, Any] = {
+        "observation.state": {"dtype": "float32", "shape": [obs_dim], "names": None},
+        "action": {"dtype": "float32", "shape": [act_dim], "names": None},
+    }
+    for camera in cameras:
+        features[f"observation.images.{camera}"] = {
+            "dtype": "video",
+            "shape": [size[0], size[1], 3],
+            "names": ["height", "width", "channels"],
+        }
+    return features
+
+
+def _check_dims(record: Mapping[str, Any], obs_dim: int, act_dim: int) -> None:
+    if record["obs"].shape[1] != obs_dim:
+        raise ValueError(
+            f"episode {record['seed']}: observation dimension {record['obs'].shape[1]} "
+            f"does not match episode 0 dimension {obs_dim}"
+        )
+    if record["act"].shape[1] != act_dim:
+        raise ValueError(
+            f"episode {record['seed']}: action dimension {record['act'].shape[1]} "
+            f"does not match episode 0 dimension {act_dim}"
+        )
+
+
+def _add_episode(dataset: LeRobotDataset, record: Mapping[str, Any], instruction: str) -> None:
+    for frame in range(len(record["obs"])):
+        item = {
+            "observation.state": record["obs"][frame],
+            "action": record["act"][frame],
+            "task": instruction,
+        }
+        for camera, frames in record["images"].items():
+            item[f"observation.images.{camera}"] = frames[frame]
+        dataset.add_frame(item)
+    dataset.save_episode()
+
+
+def _discard(dataset: LeRobotDataset | None, output: Path) -> None:
+    """Close LeRobot's open writers (they flush on close) and remove ``output``."""
+    if dataset is not None:
+        try:
+            dataset.finalize()
+        except Exception:  # noqa: BLE001 - best effort; the directory is removed next
+            pass
+    shutil.rmtree(output, ignore_errors=True)
 
 
 def export_lerobot(
-    folder: Path,
-    obs_fn: Callable[[dict[str, np.ndarray], Mapping[str, Any]], np.ndarray],
-    act_fn: Callable[[dict[str, np.ndarray], Mapping[str, Any]], np.ndarray],
+    path: Path,
+    task: Task,
     output: Path,
     *,
+    obs_fn: ArrayFn = generic_state_obs,
+    act_fn: ArrayFn = raw_actions,
+    build_result: tuple[Any, Any, dict[str, Any]] | None = None,
+    filter_key: str | None = None,
+    action_label: str | None = None,
+    labels_path: Path | None = None,
+    cameras: Sequence[str] | None = None,
+    image_size: tuple[int, int] = DEFAULT_IMAGE_SIZE,
     repo_id: str = DEFAULT_REPO_ID,
-    judge_hashes: Mapping[str, str] | None = None,
+    robot_type: str | None = None,
 ) -> dict[str, Any]:
-    """Export a ``foundry.dataset.v1`` folder to a local LeRobot v3.0 dataset.
+    """Export ``path`` (one HDF5 dataset) to a LeRobot v3.0 folder at ``output``.
 
-    Writes ``observation.state`` and ``action`` float32 features plus
-    ``meta/foundry_manifest.json`` provenance. Returns the provenance dict.
+    ``cameras=None`` uses ``task.cameras``; ``cameras=()`` exports state/action
+    only. Returns the provenance dict written to ``meta/foundry_manifest.json``.
     """
-    folder, output = Path(folder), Path(output)
+    path, output = Path(path), Path(output)
     if output.exists():
         raise FileExistsError(f"output directory already exists: {output}")
     if not callable(obs_fn) or not callable(act_fn):
         raise TypeError("obs_fn and act_fn must be callable")
-    manifest, manifest_digest = _load_manifest(folder)
-    control_dt_s, fps = _validate_manifest(manifest)
-    resolved_judge_hashes = _resolve_judge_hashes(judge_hashes, manifest)
-    episodes, obs_dim, act_dim = _load_episode_arrays(folder, manifest, obs_fn, act_fn)
-
-    features = {
-        "observation.state": {"dtype": "float32", "shape": [obs_dim], "names": None},
-        "action": {"dtype": "float32", "shape": [act_dim], "names": None},
-    }
-    dataset = LeRobotDataset.create(
-        repo_id=repo_id,
-        fps=fps,
-        features={
-            key: {**spec, "shape": tuple(spec["shape"])}
-            for key, spec in features.items()
-        },
-        root=output,
-        use_videos=False,
-    )
+    meta = read_meta(path)
+    instruction = _instruction(meta)
+    control_dt_s, fps = _fps(meta)
+    names = list_demos(path, filter_key)
+    if not names:
+        raise ValueError(f"{path}: no demos to export")
+    labels = _load_labels(labels_path, names)
+    build_result = build_result or task.build()
+    cameras = tuple(task.cameras if cameras is None else cameras)
+    model = build_result[0]
+    recorder = CameraRecorder(model, cameras, *image_size) if cameras else None
+    dataset = None
+    episodes: list[dict[str, Any]] = []
     try:
-        for record in episodes:
-            obs, act = record["obs"], record["act"]
-            for frame in range(len(obs)):
-                dataset.add_frame(
-                    {
-                        "observation.state": obs[frame],
-                        "action": act[frame],
-                        "task": manifest["task"],
-                    }
+        for index, name in enumerate(names):
+            record = _episode_record(
+                task, build_result, path, name, meta, obs_fn, act_fn, action_label, recorder
+            )
+            if dataset is None:
+                obs_dim, act_dim = record["obs"].shape[1], record["act"].shape[1]
+                features = _features(obs_dim, act_dim, cameras, image_size)
+                dataset = LeRobotDataset.create(
+                    repo_id=repo_id,
+                    fps=fps,
+                    features={k: {**v, "shape": tuple(v["shape"])} for k, v in features.items()},
+                    root=output,
+                    robot_type=robot_type,
+                    use_videos=bool(cameras),
                 )
-            dataset.save_episode()
+            _check_dims(record, obs_dim, act_dim)
+            _add_episode(dataset, record, instruction)
+            episodes.append(
+                {
+                    "episode_index": index,
+                    "demo": name,
+                    "seed": record["seed"],
+                    "frames": int(len(record["obs"])),
+                    "instruction": instruction,
+                }
+            )
         dataset.finalize()
     except BaseException:
-        shutil.rmtree(output, ignore_errors=True)
+        _discard(dataset, output)
         raise
+    finally:
+        if recorder is not None:
+            recorder.close()
 
     provenance: dict[str, Any] = {
         "schema": PROVENANCE_SCHEMA,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "task": manifest["task"],
-        "source_dataset_schema": manifest["schema"],
-        "source_manifest_sha256": manifest_digest,
-        "model_sha256": manifest["model_sha256"],
-        "judge_hashes": resolved_judge_hashes,
+        "task": meta["task"],
+        "instruction": instruction,
+        "source_file": path.name,
+        "source_schema": meta["schema"],
+        "filter_key": filter_key,
+        "action_label": action_label,
+        "asset_revisions": meta["asset_revisions"],
+        "mujoco_version": meta["mujoco_version"],
         "fps": fps,
         "control_dt_s": control_dt_s,
+        "robot_type": robot_type,
         "features": features,
+        "cameras": camera_info(model, cameras, *image_size) if cameras else {},
         "total_episodes": len(episodes),
-        "total_frames": sum(len(record["obs"]) for record in episodes),
-        "episodes": [
-            {
-                "episode_index": index,
-                "seed": int(record["entry"]["seed"]),
-                "source_npz": record["entry"]["npz"],
-                "source_npz_sha256": record["entry"]["npz_sha256"],
-                "frames": int(len(record["obs"])),
-            }
-            for index, record in enumerate(episodes)
-        ],
+        "total_frames": sum(item["frames"] for item in episodes),
+        "episodes": episodes,
         "exporter": {
-            "script": _SCRIPT_PATH.name,
-            "script_sha256": sha256(_SCRIPT_PATH),
+            "script": Path(__file__).name,
             "lerobot_version": importlib.metadata.version("lerobot"),
             "lerobot_codebase_version": CODEBASE_VERSION,
+            "mujoco_version": mujoco.__version__,
             "numpy_version": np.__version__,
         },
     }
     write_json(output / "meta" / "foundry_manifest.json", provenance)
+    if labels is not None:
+        write_json(output / "meta" / "foundry_labels.json", _labels_payload(path, labels, episodes))
     return provenance
+
+
+def _labels_payload(
+    path: Path, labels: Mapping[str, Mapping[str, Any]], episodes: Sequence[Mapping[str, Any]]
+) -> dict[str, Any]:
+    rows = []
+    for item in episodes:
+        label = labels[item["demo"]]
+        if int(label["seed"]) != int(item["seed"]):
+            raise ValueError(f"labels sidecar seed mismatch for {item['demo']}")
+        row = {
+            "episode_index": item["episode_index"],
+            "demo": item["demo"],
+            "seed": item["seed"],
+            "success": bool(label["success"]),
+            "conditions": dict(label["conditions"]),
+        }
+        if label.get("failure_type") is not None:
+            row["failure_type"] = label["failure_type"]
+        rows.append(row)
+    return {
+        "note": "judge labels; not LeRobot features and not used for training by default",
+        "source_file": path.name,
+        "episodes": rows,
+    }

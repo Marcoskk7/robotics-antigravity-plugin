@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping, Sequence
 import mujoco
 import numpy as np
 
-from episode import integration_state
+from replay import integration_state
 from task import Task, default_pack
 
 Policy = Callable[[int, Any, Any, Any, dict[str, Any], Mapping[str, Any]], np.ndarray]
@@ -21,14 +21,14 @@ def rollout(
     seed: int,
     steps: int,
     *,
-    build_result: tuple[Any, Any, dict[str, Any], str] | None = None,
+    build_result: tuple[Any, Any, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Run ``policy`` closed-loop for ``steps`` control steps.
 
     ``policy(step, model, data, robot, scene, last_state_record)`` returns the
     ctrl array applied at that step.
     """
-    model, robot, properties, digest = build_result or task.build()
+    model, robot, properties = build_result or task.build()
     data, scene = task.initialize(model, robot, properties, seed)
     initial_qpos, initial_qvel = data.qpos.copy(), data.qvel.copy()
     initial_state = integration_state(model, data)
@@ -48,7 +48,6 @@ def rollout(
         initial_qpos=initial_qpos,
         initial_qvel=initial_qvel,
         seed=np.asarray(seed),
-        model_sha256=np.asarray(digest),
     )
     if task.initial_arrays is not None:
         for key, value in task.initial_arrays(data, scene).items():

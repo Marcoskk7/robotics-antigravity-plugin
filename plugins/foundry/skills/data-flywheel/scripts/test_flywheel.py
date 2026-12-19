@@ -1,7 +1,13 @@
-"""Tests for the task-agnostic data-flywheel pipeline using a toy pendulum task."""
+"""Tests for the task-agnostic data-flywheel pipeline using a toy pendulum task.
+
+The toy task defined here (``TOY_TASK``) is also imported by
+``test_replay.py``, ``test_lerobot_export.py`` and
+``test_robomimic_obs_export.py``.
+"""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import tempfile
@@ -10,21 +16,29 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import h5py
 import mujoco
 import numpy as np
 import torch
 
-from collect import collect_dataset, collect_episode, replay_dataset_episode
-from dataset import read_episode, read_manifest, sha256, write_json
+from collect import collect_dataset
+from dataset import (
+    SCHEMA,
+    assert_no_task_labels,
+    list_demos,
+    read_demo,
+    read_filter_key,
+    read_meta,
+)
 from degrade import (
     mix_failed_dataset,
     noisy_actions,
-    write_noise_dataset,
-    write_subset_dataset,
+    write_noise_labels,
+    write_subset_mask,
 )
-from episode import Recorder, model_hash, replay_episode
 from evaluate import rollout, summarise, wilson
-from frozen_judge import load_frozen_judge, verify_frozen
+from frozen_judge import load_frozen_judge, sha256, verify_frozen
+from replay import ReplayError, replay_file, verify_dataset_replay
 from task import ExpertStep, Task
 from train_student import (
     TRAINING_METHODS,
@@ -39,6 +53,7 @@ TOY_XML = """
 <mujoco>
   <option timestep="0.01"/>
   <worldbody>
+    <camera name="side_cam" pos="0 -1.5 0.8" xyaxes="1 0 0 0 0 1" fovy="60"/>
     <body name="arm" pos="0 0 1">
       <joint name="hinge" type="hinge" axis="0 1 0"/>
       <geom name="arm_geom" type="capsule" size="0.03 0.2" pos="0 0 -0.2"/>
@@ -50,8 +65,9 @@ TOY_XML = """
 
 
 def toy_build():
-    model = mujoco.MjModel.from_xml_string(TOY_XML)
-    return model, None, {}, model_hash(model)
+    spec = mujoco.MjSpec.from_string(TOY_XML)
+    model = spec.compile()
+    return model, None, {"model_xml": spec.to_xml()}
 
 
 def toy_initialize(model, robot, properties, seed):
@@ -59,14 +75,15 @@ def toy_initialize(model, robot, properties, seed):
     rng = np.random.default_rng(seed)
     data.qpos[0] = rng.uniform(-0.4, 0.4)
     mujoco.mj_forward(model, data)
-    return data, {"start_q": float(data.qpos[0])}
+    return data, {"start_q": float(data.qpos[0]), "steps": 4 + seed % 3}
 
 
 def toy_expert(model, data, robot, properties, scene):
-    for step in range(6):
+    for step in range(scene["steps"]):
         yield ExpertStep(
-            name="push" if step < 3 else "hold",
-            ctrl=np.array([0.4 if step < 3 else 0.0]),
+            name="push" if step < 2 else "hold",
+            ctrl=np.array([0.4 if step < 2 else -0.2]),
+            extra={"target": [0.1 * step]},
         )
 
 
@@ -84,6 +101,7 @@ def toy_initial_arrays(data, scene):
 
 TOY_TASK = Task(
     name="toy-pendulum",
+    instruction="swing the pendulum",
     control_dt=0.02,
     build=toy_build,
     initialize=toy_initialize,
@@ -91,10 +109,13 @@ TOY_TASK = Task(
     state=toy_state,
     facts=toy_facts,
     initial_arrays=toy_initial_arrays,
+    cameras=("side_cam",),
+    asset_revisions={"toy": "inline"},
 )
 
-OBS_FN = lambda arrays, manifest: arrays["qpos"][:-1]
-ACT_FN = lambda arrays, manifest: arrays["ctrl"]
+OBS_FN = lambda arrays, meta: arrays["qpos"][:-1]
+ACT_FN = lambda arrays, meta: arrays["ctrl"]
+FORBIDDEN = ("success", "failure", "reward", "label", "done")
 
 
 class FlywheelTests(unittest.TestCase):
@@ -102,44 +123,77 @@ class FlywheelTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.build = TOY_TASK.build()
 
-    def test_collect_dataset_and_replay(self):
-        folder = self.root / "clean"
-        manifest = collect_dataset(TOY_TASK, [0, 1], folder)
-        self.assertEqual(manifest["schema"], "foundry.dataset.v1")
-        self.assertEqual(manifest["task"], "toy-pendulum")
-        self.assertEqual([e["seed"] for e in manifest["episodes"]], [0, 1])
-        entry = manifest["episodes"][0]
-        arrays = read_episode(folder, entry)
-        self.assertEqual(arrays["ctrl"].shape, (6, 1))
-        self.assertEqual(arrays["qpos"].shape, (7, 1))
-        self.assertEqual(arrays["phase_name"][0], "push")
-        self.assertEqual(arrays["phase_name"][-1], "hold")
-        self.assertEqual(int(arrays["seed"].item()), 0)
-        self.assertEqual(float(arrays["start_q"].item()), entry["scene"]["start_q"])
-        result = replay_dataset_episode(TOY_TASK.build()[0], folder, entry, 0.02)
-        self.assertTrue(result["accepted"])
-        self.assertEqual(result["reason"], "ok")
+    def collect(self, seeds, name="clean.hdf5", task=TOY_TASK):
+        path = self.root / name
+        collect_dataset(task, seeds, path, build_result=self.build)
+        return path
 
-    def test_replay_rejects_changed_model_and_ctrl(self):
-        folder = self.root / "clean"
-        manifest = collect_dataset(TOY_TASK, [0], folder)
-        entry = manifest["episodes"][0]
-        changed_model = TOY_TASK.build()[0]
-        changed_model.opt.timestep *= 2
-        self.assertEqual(
-            replay_dataset_episode(changed_model, folder, entry, 0.02)["reason"],
-            "model_hash_mismatch",
-        )
-        path = folder / entry["npz"]
-        with np.load(path, allow_pickle=False) as file:
-            arrays = {key: file[key].copy() for key in file.files}
-        arrays["ctrl"][:] += 0.5
-        np.savez_compressed(path, **arrays)
-        entry["npz_sha256"] = sha256(path)
-        result = replay_dataset_episode(TOY_TASK.build()[0], folder, entry, 0.02)
-        self.assertFalse(result["accepted"])
-        self.assertEqual(result["reason"], "state_error_exceeds_threshold")
+    def test_collect_writes_robomimic_structure(self):
+        path = self.collect([0, 1, 2])
+        with h5py.File(path) as file:
+            data = file["data"]
+            self.assertEqual(list(data.keys()), ["demo_0", "demo_1", "demo_2"])
+            self.assertEqual(int(data.attrs["total"]), 4 + 5 + 6)
+            env_args = json.loads(data.attrs["env_args"])
+            self.assertEqual(env_args["env_name"], "toy-pendulum")
+            self.assertEqual(env_args["type"], 0)
+            self.assertEqual(env_args["env_kwargs"]["instruction"], "swing the pendulum")
+            self.assertEqual(data.attrs["foundry_schema"], SCHEMA)
+            demo = data["demo_1"]
+            self.assertEqual(int(demo.attrs["num_samples"]), 5)
+            self.assertIn("<mujoco", demo.attrs["model_file"])
+            self.assertEqual(demo["states"].shape, (5, mujoco.mj_stateSize(self.build[0], mujoco.mjtState.mjSTATE_INTEGRATION)))
+            self.assertEqual(demo["actions"].dtype, np.float64)
+            self.assertEqual(sorted(demo.keys()), ["actions", "expert", "final_state", "states"])
+            self.assertNotIn("rewards", demo)
+            self.assertNotIn("obs", demo)
+        meta = read_meta(path)
+        self.assertEqual(meta["instruction"], "swing the pendulum")
+        self.assertEqual(meta["cameras"], ["side_cam"])
+        self.assertEqual(meta["asset_revisions"], {"toy": "inline"})
+        layout = {name: (offset, size) for name, offset, size in meta["state_layout"]}
+        self.assertEqual(layout["TIME"], (0, 1))
+        self.assertEqual(layout["QPOS"], (1, 1))
+        self.assertEqual([e["seed"] for e in meta["episodes"]], [0, 1, 2])
+        self.assertEqual(meta["episodes"][0]["phase_names"], ["push", "hold"])
+        self.assertIn("final_qpos", meta["episodes"][0]["facts"])
+
+    def test_missing_instruction_is_rejected(self):
+        for value in ("", "   "):
+            with self.assertRaises(ValueError):
+                self.collect([0], task=dataclasses.replace(TOY_TASK, instruction=value))
+        self.assertFalse((self.root / "clean.hdf5").exists())
+
+    def test_replay_regenerates_task_arrays(self):
+        path = self.collect([0, 1])
+        arrays, report, demo = replay_file(TOY_TASK, self.build, path, "demo_0")
+        self.assertEqual(report["max_error"], 0.0)
+        self.assertEqual(arrays["ctrl"].shape, (4, 1))
+        self.assertEqual(arrays["qpos"].shape, (5, 1))
+        self.assertEqual(list(arrays["phase_name"]), ["push", "push", "hold", "hold"])
+        self.assertEqual(int(arrays["seed"]), 0)
+        self.assertEqual(float(arrays["start_q"]), demo["ep_meta"]["scene"]["start_q"])
+        np.testing.assert_array_equal(arrays["target"][:, 0], [0.0, 0.1, 0.2, 0.30000000000000004])
+        summary = verify_dataset_replay(TOY_TASK, self.build, path)
+        self.assertEqual((summary["accepted"], summary["pass_rate"]), (2, 1.0))
+
+    def test_replay_rejects_tampered_actions_and_changed_model(self):
+        path = self.collect([0])
+        with h5py.File(path, "r+") as file:
+            file["data/demo_0/actions"][2, 0] += 0.5
+        with self.assertRaises(ReplayError) as caught:
+            replay_file(TOY_TASK, self.build, path, "demo_0")
+        self.assertEqual(caught.exception.reason, "state_error_exceeds_threshold")
+        self.assertEqual(caught.exception.step, 3)
+        summary = verify_dataset_replay(TOY_TASK, self.build, path)
+        self.assertEqual(summary["rejected"], 1)
+        path = self.collect([0], name="other.hdf5")
+        changed = TOY_TASK.build()
+        changed[0].body_mass[1] *= 2
+        with self.assertRaises(ReplayError):
+            replay_file(TOY_TASK, changed, path, "demo_0")
 
     def test_noise_definition(self):
         limits = np.array([[-2, 2], [0, 0.072]])
@@ -151,35 +205,51 @@ class FlywheelTests(unittest.TestCase):
         np.testing.assert_array_equal(actions, np.clip(ctrl + noise, limits[:, 0], limits[:, 1]))
         np.testing.assert_allclose((noise / np.ptp(limits, axis=1)).std(0), 0.3, atol=0.005)
 
-    def test_degrade_pipeline(self):
-        clean = self.root / "clean"
-        collect_dataset(TOY_TASK, [0, 1], clean)
-        noise = write_noise_dataset(clean, self.root / "noise30")
-        self.assertEqual(len(noise["episodes"]), 2)
-        self.assertEqual(noise["episodes"][0]["variant"], "offline_action_label_noise30")
-        with np.load(clean / noise["episodes"][0]["npz"]) as c, np.load(
-            self.root / "noise30" / noise["episodes"][0]["npz"]
-        ) as n:
-            np.testing.assert_array_equal(c["ctrl"], n["ctrl_clean"])
-            np.testing.assert_array_equal(n["ctrl"], np.clip(n["ctrl_clean"] + n["action_noise_unclipped"], -1.0, 1.0))
-            np.testing.assert_array_equal(c["qpos"], n["qpos"])
-        subset = write_subset_dataset(clean, self.root / "subset25", count=1, selection_seed=7)
-        self.assertEqual(len(subset["episodes"]), 1)
-        entry = subset["episodes"][0]
-        self.assertEqual(sha256(clean / entry["npz"]), sha256(self.root / "subset25" / entry["npz"]))
-        failures = self.root / "failures"
-        collect_dataset(TOY_TASK, [0], failures)
-        mixed = mix_failed_dataset(clean, failures, self.root / "mixed_fail")
-        self.assertEqual([e["seed"] for e in mixed["episodes"]], [0, 1])
-        self.assertEqual(mixed["failure_fraction"], 0.5)
-        self.assertEqual(
-            sha256(self.root / "mixed_fail" / mixed["episodes"][0]["npz"]),
-            sha256(failures / mixed["episodes"][0]["npz"]),
+    def test_variants_noise_subset_mixed(self):
+        clean = self.collect([0, 1, 2])
+        noise = write_noise_labels(clean)
+        self.assertEqual(noise["episodes"], 3)
+        demo = read_demo(clean, "demo_1")
+        labels = demo["action_labels"]
+        np.testing.assert_array_equal(
+            labels["noise30"], np.clip(demo["actions"] + labels["noise30_unclipped_noise"], -1.0, 1.0)
         )
-        self.assertEqual(
-            sha256(self.root / "mixed_fail" / mixed["episodes"][1]["npz"]),
-            sha256(clean / mixed["episodes"][1]["npz"]),
+        expected, _ = noisy_actions(demo["actions"], np.array([[-1.0, 1.0]]), 1)
+        np.testing.assert_array_equal(labels["noise30"], expected)
+        subset = write_subset_mask(clean, count=2, selection_seed=7)
+        self.assertEqual(len(subset["seeds"]), 2)
+        with h5py.File(clean) as file:
+            self.assertEqual(file["mask/subset25"].dtype.kind, "S")
+        self.assertEqual(list_demos(clean, "subset25"), read_filter_key(clean, "subset25"))
+        meta = read_meta(clean)
+        self.assertEqual(set(meta["variants"]), {"noise30", "subset25"})
+        self.assertEqual(meta["masks"], ["subset25"])
+        failures = self.collect([2], name="failures.hdf5")
+        mixed_path = self.root / "mixed_fail.hdf5"
+        mixed = mix_failed_dataset(clean, failures, mixed_path)
+        self.assertEqual(mixed["replaced_seeds"], [2])
+        mixed_meta = read_meta(mixed_path)
+        self.assertEqual([e["seed"] for e in mixed_meta["episodes"]], [0, 1, 2])
+        self.assertEqual(mixed_meta["total"], 15)
+        np.testing.assert_array_equal(
+            read_demo(mixed_path, "demo_2")["states"], read_demo(failures, "demo_0")["states"]
         )
+        self.assertEqual(read_demo(mixed_path, "demo_0")["action_labels"], {})
+        for path in (clean, failures, mixed_path):
+            assert_no_task_labels(path, FORBIDDEN)
+        self.assertEqual(verify_dataset_replay(TOY_TASK, self.build, mixed_path)["pass_rate"], 1.0)
+
+    def test_label_leak_scan(self):
+        path = self.collect([0])
+        with h5py.File(path, "r+") as file:
+            file["data/demo_0"].attrs["success"] = True
+        with self.assertRaises(ValueError):
+            assert_no_task_labels(path, FORBIDDEN)
+        path = self.collect([0], name="b.hdf5")
+        with h5py.File(path, "r+") as file:
+            file["data/demo_0/expert"].create_dataset("reward", data=np.zeros(4))
+        with self.assertRaises(ValueError):
+            assert_no_task_labels(path, FORBIDDEN)
 
     def test_frozen_judge(self):
         judge_dir = self.root / "judge"
@@ -196,14 +266,34 @@ class FlywheelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_frozen(judge_dir)
 
-    def test_train_and_rollout(self):
-        clean = self.root / "clean"
-        collect_dataset(TOY_TASK, [0, 1], clean)
-        obs, acts, manifest = load_dataset(
-            clean, OBS_FN, ACT_FN, expected_episodes=2, allowed_seeds=[0, 1]
+    def test_load_dataset_filter_key_and_action_label(self):
+        clean = self.collect([0, 1, 2])
+        write_noise_labels(clean)
+        write_subset_mask(clean, count=2, selection_seed=7)
+        obs, acts, meta = load_dataset(
+            clean, OBS_FN, ACT_FN, task=TOY_TASK, build_result=self.build,
+            expected_episodes=3, allowed_seeds=[0, 1, 2],
         )
-        self.assertEqual(obs.shape, (12, 1))
-        self.assertEqual(acts.shape, (12, 1))
+        self.assertEqual(obs.shape, (15, 1))
+        self.assertEqual(meta["selected_demos"], ["demo_0", "demo_1", "demo_2"])
+        _, noisy, _ = load_dataset(
+            clean, OBS_FN, ACT_FN, task=TOY_TASK, build_result=self.build, action_label="noise30"
+        )
+        expected = np.concatenate([read_demo(clean, n)["action_labels"]["noise30"] for n in list_demos(clean)])
+        np.testing.assert_array_equal(noisy, expected)
+        sub_obs, _, sub_meta = load_dataset(
+            clean, OBS_FN, ACT_FN, task=TOY_TASK, build_result=self.build, filter_key="subset25",
+            expected_episodes=2,
+        )
+        self.assertEqual(sub_meta["selected_demos"], list_demos(clean, "subset25"))
+        with self.assertRaises(ValueError):
+            load_dataset(clean, OBS_FN, ACT_FN, task=TOY_TASK, build_result=self.build, allowed_seeds=[0])
+
+    def test_train_and_rollout(self):
+        clean = self.collect([0, 1])
+        obs, acts, _ = load_dataset(
+            clean, OBS_FN, ACT_FN, task=TOY_TASK, build_result=self.build, expected_episodes=2
+        )
         x, mean_x, std_x = normalize(obs)
         y, mean_y, std_y = normalize(acts)
         stats = {"obs_mean": mean_x, "obs_std": std_x, "act_mean": mean_y, "act_std": std_y}
@@ -218,7 +308,6 @@ class FlywheelTests(unittest.TestCase):
         }
         model, metrics = train("bc", x, y, stats, settings, 17)
         self.assertEqual(tuple(model(torch.zeros(1, 1)).shape), (1, 1))
-        self.assertIn("normalized_train_mse", metrics)
         self.assertTrue(np.isfinite(metrics["normalized_train_mse"]))
 
         def toy_method(x, y, stats, settings, seed):
@@ -232,12 +321,12 @@ class FlywheelTests(unittest.TestCase):
         self.assertTrue(custom_metrics["toy"])
         checkpoint_path = save_checkpoint(model, stats, settings, self.root / "students", 17, dataset="clean")
         self.assertTrue(checkpoint_path.is_file())
-        self.assertEqual(manifest["model_sha256"], TOY_TASK.build()[3])
 
         policy = lambda step, model, data, robot, scene, last: np.array([0.1])
         arrays, scene = rollout(TOY_TASK, policy, 0, 4)
         self.assertEqual(arrays["ctrl"].shape, (4, 1))
         self.assertEqual(arrays["qpos"].shape, (5, 1))
+        self.assertNotIn("model_sha256", arrays)
         self.assertEqual(float(arrays["start_q"].item()), scene["start_q"])
         summary = summarise(
             [
@@ -249,29 +338,6 @@ class FlywheelTests(unittest.TestCase):
         self.assertEqual(summary["failed_condition_counts"]["a"], 1)
         low, high = wilson(1, 2)
         self.assertTrue(0 <= low <= 0.5 <= high <= 1)
-
-    def test_recorder_replay(self):
-        model = toy_build()[0]
-        original = model_hash(model)
-        self.assertEqual(original, model_hash(toy_build()[0]))
-        model.opt.timestep *= 2
-        self.assertNotEqual(original, model_hash(model))
-        model = toy_build()[0]
-        data = mujoco.MjData(model)
-        mujoco.mj_forward(model, data)
-        recorder = Recorder(model)
-        recorder.start(data)
-        for _ in range(8):
-            data.ctrl[:] = 0.2
-            mujoco.mj_step(model, data)
-            recorder.append(data)
-        manifest_path = recorder.save(self.root / "episode", 0)
-        result = replay_episode(toy_build()[0], manifest_path, 1e-12)
-        self.assertTrue(result["accepted"])
-        self.assertEqual(result["steps_compared"], 8)
-        changed = toy_build()[0]
-        changed.opt.timestep *= 2
-        self.assertEqual(replay_episode(changed, manifest_path, 1e-12)["reason"], "model_hash_mismatch")
 
 
 if __name__ == "__main__":

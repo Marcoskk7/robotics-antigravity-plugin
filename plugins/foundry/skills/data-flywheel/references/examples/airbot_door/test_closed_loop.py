@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import types
 from pathlib import Path
 
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -16,10 +18,8 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import run_closed_loop as rcl
-
-
-def _write_manifest(folder: Path, manifest: dict) -> None:
-    (folder / "manifest.json").write_text(json.dumps(manifest))
+from dataset import read_demo, read_meta
+from degrade import write_subset_mask
 
 
 def _synthetic_model_records(success_counts: dict[str, list[int]], trials: int = 50):
@@ -193,143 +193,113 @@ def test_observe_and_actions_dimensions():
     )
 
 
-def test_load_student_dataset_synthetic_episode(tmp_path):
+@pytest.fixture(scope="module")
+def door_clean(tmp_path_factory):
+    """Two real door demos collected with the HDF5 pipeline (cached asset)."""
     door_task = rcl.load_door_task_module()
-    folder = tmp_path / "clean"
-    folder.mkdir()
-    steps = rcl.STEPS
-    qpos = np.zeros((steps + 1, 9), dtype=np.float64)
-    qpos[:, :6] = np.linspace(0.0, 1.0, steps + 1)[:, None]
-    handle_pose = np.zeros((steps + 1, 7), dtype=np.float64)
-    handle_pose[:, 3] = 1.0
-    ctrl = np.tile(np.arange(7, dtype=np.float64), (steps, 1)) * 0.01
-    arrays = {
-        "qpos": qpos,
-        "gripper_opening_m": np.zeros(steps + 1, dtype=np.float64),
-        "handle_pose": handle_pose,
-        "door_angle_rad": np.zeros(steps + 1, dtype=np.float64),
-        "ctrl": ctrl,
-        "door_anchor_pose": np.array([0.66, 0.1, 0.31, 1.0, 0.0, 0.0, 0.0]),
-        "door_yaw_rad": np.asarray(0.02),
-        "initial_arm_qpos": np.zeros(6, dtype=np.float64),
-        "pull_target_rad": np.asarray(0.37),
-        "seed": np.asarray(0),
-        "model_sha256": np.asarray("model-hash"),
-    }
-    npz_path = folder / "episode_000000.npz"
-    np.savez_compressed(npz_path, **arrays)
-    (folder / "episode_000000.facts.json").write_text("{}\n")
-    manifest = {
-        "qpos_joints": [
-            {"name": f"joint{i}", "qpos_address": i - 1, "dof_address": i - 1}
-            for i in range(1, 7)
-        ],
-        "actuator_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "gripper"],
-        "episodes": [
-            {
-                "seed": 0,
-                "npz": npz_path.name,
-                "npz_sha256": rcl.sha256(npz_path),
-                "facts": "episode_000000.facts.json",
-                "model_sha256": "model-hash",
-            }
-        ],
-    }
-    _write_manifest(folder, manifest)
-    obs, acts, loaded_manifest = rcl.load_student_dataset(
-        folder, door_task, expected_episodes=1, train_seeds=[0]
+    task = door_task.make_task(rcl.resolve_asset_xml())
+    build_result = task.build()
+    path = tmp_path_factory.mktemp("door") / "clean.hdf5"
+    rcl.collect_clean_dataset(task, [0, 1], path, build_result, progress=False)
+    return door_task, task, build_result, path
+
+
+def test_scene_camera_instruction_and_revisions(door_clean):
+    door_task, task, build_result, path = door_clean
+    model = build_result[0]
+    names = [model.camera(i).name for i in range(model.ncam)]
+    # The Robosuite table arena ships its own cameras (arena/frontview, ...);
+    # exports only use task.cameras, so require those two to be present.
+    assert {"scene_cam", "wrist_cam"} <= set(names)
+    cam = model.camera("scene_cam")
+    np.testing.assert_allclose(cam.pos, door_task.SCENE_CAM_POS)
+    assert float(model.cam_fovy[cam.id]) == pytest.approx(50.0)
+    assert task.instruction == "pull the door open by its handle"
+    assert task.cameras == ("scene_cam", "wrist_cam")
+    assert set(task.asset_revisions) == {"airbot_play_g2", "robosuite"}
+    assert task.asset_revisions["robosuite"] == door_task.ROBOSUITE_REVISION
+    meta = read_meta(path)
+    assert meta["instruction"] == task.instruction
+    assert meta["asset_revisions"] == dict(task.asset_revisions)
+    assert [entry["demo"] for entry in meta["episodes"]] == ["demo_0", "demo_1"]
+
+
+def test_load_student_dataset_from_hdf5(door_clean, tmp_path):
+    door_task, task, build_result, path = door_clean
+    clean = tmp_path / "clean.hdf5"
+    shutil.copyfile(path, clean)
+    kwargs = dict(task=task, build_result=build_result)
+    obs, acts, meta = rcl.load_student_dataset(
+        clean, door_task, expected_episodes=2, train_seeds=[0, 1], **kwargs
     )
-    assert obs.shape == (steps, 12)
-    assert acts.shape == (steps, 7)
+    steps = rcl.STEPS
+    assert obs.shape == (2 * steps, 12) and acts.shape == (2 * steps, 7)
     assert obs.dtype == np.float32 and acts.dtype == np.float32
-    assert loaded_manifest["episodes"][0]["seed"] == 0
-    np.testing.assert_allclose(acts, ctrl.astype(np.float32))
+    assert meta["selected_demos"] == ["demo_0", "demo_1"]
     with pytest.raises(ValueError):
-        rcl.load_student_dataset(folder, door_task, expected_episodes=1, train_seeds=[1])
+        rcl.load_student_dataset(clean, door_task, expected_episodes=2, train_seeds=[0], **kwargs)
     with pytest.raises(ValueError):
-        rcl.load_student_dataset(folder, door_task, expected_episodes=2, train_seeds=[0])
+        rcl.load_student_dataset(clean, door_task, expected_episodes=3, train_seeds=[0, 1], **kwargs)
+
+    rcl.build_noise30_labels(clean)
+    _, noisy, _ = rcl.load_student_dataset(
+        clean, door_task, expected_episodes=2, train_seeds=[0, 1], action_label="noise30", **kwargs
+    )
+    assert not np.array_equal(noisy, acts)
+    label = read_demo(clean, "demo_1")["action_labels"]["noise30"]
+    np.testing.assert_array_equal(
+        noisy[steps:], door_task.actions({"ctrl": label}, meta, absolute=True)
+    )
+    write_subset_mask(clean, count=1, selection_seed=3, variant="subset25")
+    sub_obs, _, sub_meta = rcl.load_student_dataset(
+        clean, door_task, expected_episodes=1, train_seeds=[0, 1], filter_key="subset25", **kwargs
+    )
+    assert sub_obs.shape == (steps, 12)
+    assert rcl.dataset_source("subset25") == {
+        "file": "clean.hdf5", "filter_key": "subset25", "action_label": None,
+    }
+    assert rcl.dataset_source("noise30")["action_label"] == "noise30"
+    assert rcl.dataset_source("mixed_fail")["file"] == "mixed_fail.hdf5"
 
 
-def test_write_labels_and_no_label_leak(tmp_path):
-    folder = tmp_path / "clean"
-    folder.mkdir()
-    arrays = {
-        "qpos": np.zeros((2, 9)),
-        "door_anchor_pose": np.array([0.66, 0.08, 0.3, 1.0, 0.0, 0.0, 0.0]),
-        "handle_initial_xyz_m": np.array([0.56, 0.1, 0.275]),
-        "initial_arm_qpos": np.zeros(6, dtype=np.float64),
-        "pull_target_rad": np.asarray(0.37),
-        "seed": np.asarray(7),
-        "model_sha256": np.asarray("m"),
-    }
-    npz_path = folder / "episode_000007.npz"
-    np.savez_compressed(npz_path, **arrays)
-    (folder / "episode_000007.facts.json").write_text(json.dumps({"final_ncon": 0}))
-    manifest = {
-        "geometry_names": ["g0"],
-        "episodes": [
-            {
-                "seed": 7,
-                "npz": npz_path.name,
-                "npz_sha256": rcl.sha256(npz_path),
-                "facts": "episode_000007.facts.json",
-                "model_sha256": "m",
-                "scene": {
-                    "door_anchor_pose": [0.66, 0.08, 0.3, 1.0, 0.0, 0.0, 0.0],
-                    "handle_initial_xyz_m": [0.56, 0.1, 0.275],
-                    "initial_arm_qpos": [0.0] * 6,
-                    "pull_target_rad": 0.37,
-                },
-                "failure_type": "miss_handle",
-            }
-        ],
-    }
+def test_write_labels_and_no_label_leak(door_clean, tmp_path):
+    _, task, build_result, path = door_clean
+    clean = tmp_path / "clean.hdf5"
+    shutil.copyfile(path, clean)
     calls = []
 
     def scorer(episode_arrays, names, scene):
-        calls.append((names, scene))
+        calls.append((episode_arrays["door_angle_rad"].shape, len(names), scene["pull_target_rad"]))
         return {
             "success": False,
             "conditions": {"a": False, "b": True},
             "values": {"x": 1.5},
         }
 
-    summary = rcl.write_dataset_labels(folder, manifest, scorer, {"judge.py": "abc"})
-    assert calls == [(
-        ["g0"],
-        {
-            "door_anchor_pose": [0.66, 0.08, 0.3, 1.0, 0.0, 0.0, 0.0],
-            "handle_initial_xyz_m": [0.56, 0.1, 0.275],
-            "initial_arm_qpos": [0.0] * 6,
-            "pull_target_rad": 0.37,
-        },
-    )]
-    assert summary["successes"] == 0 and summary["failures"] == 1
-    labels = json.loads((folder / "labels.json").read_text())
-    assert labels["judge_sha256"] == {"judge.py": "abc"}
-    assert labels["episodes"][0]["success"] is False
+    meta, summary, replay = rcl.label_dataset(task, build_result, clean, scorer)
+    assert len(calls) == 2
+    assert calls[0][0] == (rcl.STEPS + 1,)
+    assert calls[0][1] == len(meta["geometry_names"])
+    assert calls[0][2] == meta["episodes"][0]["scene"]["pull_target_rad"]
+    assert replay["pass_rate"] == 1.0 and replay["max_error"] == 0.0
+    assert summary["successes"] == 0 and summary["failures"] == 2
+    labels = json.loads((tmp_path / "clean.labels.json").read_text())
+    assert labels["dataset"] == "clean.hdf5"
+    assert labels["episodes"][0]["demo"] == "demo_0"
     assert labels["episodes"][0]["conditions"] == {"a": False, "b": True}
-    assert labels["episodes"][0]["failure_type"] == "miss_handle"
-    with np.load(npz_path, allow_pickle=False) as archive:
-        assert "success" not in archive.files
-    rcl.assert_no_task_labels(folder, manifest)
+    assert "judge_sha256" not in labels
+    rcl.assert_no_task_labels(clean)
 
-    bad_npz = folder / "episode_000008.npz"
-    np.savez_compressed(bad_npz, **dict(arrays, success=np.asarray(True)))
-    bad_manifest = {
-        "geometry_names": ["g0"],
-        "episodes": [
-            {
-                "seed": 7,
-                "npz": bad_npz.name,
-                "npz_sha256": rcl.sha256(bad_npz),
-                "facts": "episode_000007.facts.json",
-                "model_sha256": "m",
-            }
-        ],
-    }
+    with h5py.File(clean, "r+") as file:
+        file["data/demo_0"].attrs["success"] = True
     with pytest.raises(ValueError):
-        rcl.assert_no_task_labels(folder, bad_manifest)
+        rcl.assert_no_task_labels(clean)
+
+    with h5py.File(clean, "r+") as file:
+        del file["data/demo_0"].attrs["success"]
+        file["data/demo_1/actions"][100, 0] += 1e-3
+    with pytest.raises(RuntimeError, match="replay rejected"):
+        rcl.label_dataset(task, build_result, clean, scorer)
 
 
 class _PrefixModule(torch.nn.Module):
@@ -422,6 +392,7 @@ def test_bind_failure_expert_is_immutable():
 
     task = rcl.Task(
         name="toy",
+        instruction="toy instruction",
         control_dt=0.02,
         build=toy_build,
         initialize=lambda *args: None,

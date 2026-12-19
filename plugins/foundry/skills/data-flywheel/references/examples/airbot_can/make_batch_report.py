@@ -1,6 +1,7 @@
 """One-page batch report for a finished AIRBOT can closed-loop run.
 
-Reads ``results.json`` / ``student_evaluation.json`` / datasets written by
+Reads ``results.json`` / ``student_evaluation.json`` / ``clean.hdf5`` /
+``failures.hdf5`` and their ``*.labels.json`` sidecars written by
 ``run_closed_loop.py`` and writes ``batch_report.md`` plus
 ``batch_report/*.png`` (keyframe mosaic, failure examples) into the same
 folder. See ``data-flywheel/scripts/batch_report.py``.
@@ -16,6 +17,7 @@ from typing import Sequence
 import closed_loop_common as common
 from batch_report import Camera, ReportInputs, build_batch_report
 from closed_loop_student import load_locked_models, make_student_policy
+from dataset import read_meta
 from evaluate import rollout
 
 CAMERA = Camera(lookat=(0.38, 0.0, 0.22), distance=1.25, azimuth=40.0, elevation=-30.0)
@@ -23,13 +25,13 @@ CAMERA = Camera(lookat=(0.38, 0.0, 0.22), distance=1.25, azimuth=40.0, elevation
 
 def make_student_rollout(task, task_module, build_result, scorer, output_dir: Path):
     model = build_result[0]
-    clean_manifest = json.loads((output_dir / "clean" / "manifest.json").read_text())
+    clean_meta = read_meta(output_dir / "clean.hdf5")
     summary = json.loads((output_dir / "student_training.json").read_text())
     locked = {
         (item["record"]["dataset"], int(item["record"]["training_seed"])): item
         for item in load_locked_models(summary, output_dir)
     }
-    arm_q, arm_ctrl, grip_ctrl = task_module.indices(clean_manifest)
+    arm_q, arm_ctrl, grip_ctrl = task_module.indices(clean_meta)
     names = [model.geom(i).name for i in range(model.ngeom)]
 
     def run(dataset: str, training_seed: int, seed: int):
@@ -60,8 +62,8 @@ def make_report(output_dir: Path, asset_dir: Path | None = None) -> Path:
     inputs = ReportInputs(
         title="AIRBOT can",
         output_dir=output_dir,
-        model=build_result[0],
-        control_dt=task.control_dt,
+        task=task,
+        build_result=build_result,
         camera=CAMERA,
         rollout_student=make_student_rollout(task, task_module, build_result, scorer, output_dir),
     )
