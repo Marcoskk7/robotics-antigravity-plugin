@@ -1,13 +1,16 @@
 ---
 name: asset-intake
 description: >-
-  Fetch real MuJoCo assets on demand: Robosuite objects and arenas (MJCF
-  native, pinned GitHub commit) and NVIDIA SimReady USD packages (pinned
-  Hugging Face revision, BOM-verified, converted to a MuJoCo MJCF bundle).
-  Includes a physical-usability gate for mass/inertia/jaw clearance. Use when
-  a task needs real object assets instead of primitive geometry. Don't use for
-  authoring assets from scratch (use blender-creation) or for auditing MJCF
-  (use mujoco-audit).
+  Retrieve real MuJoCo task assets on demand: Robosuite objects and arenas
+  (MJCF native, pinned GitHub commit) and NVIDIA SimReady USD packages (pinned
+  Hugging Face revision, BOM-verified, converted to a MuJoCo MJCF bundle), with
+  a physical-usability gate for mass/inertia/jaw clearance. Default asset source
+  for any MuJoCo manipulation task built from a natural-language request
+  (including one-sentence prompts): task objects and support surfaces must come
+  from these libraries or the robot's own table, never hand-written primitives.
+  Also defines as-is-first usage and the user-approval workflow before any
+  asset modification. Don't use for authoring assets from scratch (use
+  blender-creation) or for auditing MJCF (use mujoco-audit).
 metadata:
   publisher: marcos
 ---
@@ -18,6 +21,64 @@ Capability skill for pulling real assets into a MuJoCo scene instead of
 hand-writing box/sphere stand-ins. Both sources are fetched into the local
 cache (`$XDG_CACHE_HOME/foundry/assets` or `~/.cache/foundry/assets`; override
 the root with `FOUNDRY_ASSET_CACHE`). Nothing is downloaded into the plugin.
+
+## Task asset sourcing (default for natural-language tasks)
+
+Activate this skill for **every** MuJoCo manipulation task built from a user
+request, even a one-sentence prompt that does not name assets (for example,
+"stack three differently textured blocks on a wooden table and export LeRobot
+format"). The task objects and support surfaces are this skill's job, not
+something to build from primitives.
+
+- **Task objects** (the things the robot grasps, moves, pushes, or places) must
+  be retrieved from Robosuite `objects/` or SimReady packages. The robot arm
+  itself is the only exception (it comes from the robot skill).
+- **Support surfaces** (table, countertop, bench, mat, platform) must also be
+  real library assets with active collision that physically support the objects:
+  a Robosuite arena (e.g. `arenas/table_arena.xml`) or a SimReady table /
+  countertop. Alternatively, use the robot model's own built-in table and
+  record that in the task output.
+- **Never hand-write** `box`, `sphere`, `cylinder`, `capsule`, or generated
+  meshes as task objects or as the support surface. Never cover a scene or
+  asset with a non-colliding thin box, plane, or wood texture to fake a
+  tabletop, and never build a collision `box` table by hand.
+- Search the environment's asset catalog first when provided (e.g.
+  `/opt/asset_catalog.json`), then the pinned library indexes. Fetch assets
+  through this skill's scripts and record source library, pinned revision, and
+  path in the task output.
+- If no suitable library asset exists, stop with `status: "asset_missing"` and
+  list what is missing. Do not fall back to primitives.
+
+See [`references/task-asset-sourcing.md`](references/task-asset-sourcing.md) for
+discovery, support-surface requirements, and the output record format.
+
+## Asset modification approval (as-is first, multi-turn)
+
+Use retrieved assets **as-is** by default. Placement/pose alignment, real-world
+scale calibration, and format conversion (e.g. SimReady USD → MJCF) are allowed
+and are not modifications. Anything that changes appearance or physical
+behavior—texture/material/color, mass, center of mass, inertia, collision
+geometry, joints, or adding/overlaying geometry or skins—is a **modification**
+and needs explicit user approval first.
+
+1. **Use the closest asset as-is.** If it differs from the user's description
+   (e.g. color or material differs) but still works physically, keep using it
+   unchanged and record the gap plus in-library alternatives in
+   `description_gaps`.
+2. **Only when the as-is asset physically cannot complete the task** (for
+   example, a sealed convex hull prevents bowls from nesting), stop before
+   changing anything and write `status: "needs_approval"` with
+   `proposed_modifications`: per object at most 3 in-library candidates
+   (`source`, `asset`, `revision`, `path`, `reason`) plus the exact proposed
+   change and its reason. Ask the user and end the turn.
+3. **Never self-approve.** In a single-turn environment that cannot deliver a
+   reply, the run must end at `needs_approval` with the candidates and proposed
+   changes recorded. In a later turn, apply only what the user explicitly
+   approved, and record each applied change in `asset_modifications` with the
+   approval evidence; everything else stays unchanged.
+
+The exact fields, examples, and rejection behavior are in
+[`references/asset-modification-approval.md`](references/asset-modification-approval.md).
 
 ## Robosuite (MJCF native, no dependency install)
 
