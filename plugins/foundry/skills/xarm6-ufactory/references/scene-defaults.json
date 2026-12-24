@@ -1,0 +1,103 @@
+{
+  "schema": 1,
+  "robot": "xArm6 + UFACTORY xArm Gripper",
+  "units": "metres; +X away from the robot, +Y left, +Z up",
+  "variants": {
+    "single": {
+      "bases": [
+        {
+          "name": "link_base",
+          "pos": [0.0, 0.0, 0.0]
+        }
+      ],
+      "table": {
+        "source": "asset-intake",
+        "top_z": 0.0,
+        "bounds": {
+          "x": [-0.05, 0.75],
+          "y": [-0.40, 0.40],
+          "z": [-0.04, 0.0]
+        }
+      },
+      "workspace": {
+        "x": [0.15, 0.65],
+        "y": [-0.30, 0.30],
+        "z": [0.0, 0.35]
+      },
+      "camera": {
+        "name": "scene_cam",
+        "pos": [0.10, -1.00, 0.80],
+        "lookat": [0.33, 0.0, 0.08],
+        "fovy": 50.0
+      },
+      "lights": [
+        {
+          "name": "scene_key_light",
+          "type": "directional",
+          "pos": [0.4, -0.5, 1.8],
+          "dir": [-0.2, 0.25, -1.0],
+          "diffuse": [0.85, 0.85, 0.85]
+        },
+        {
+          "name": "scene_fill_light",
+          "type": "directional",
+          "pos": [-0.5, 0.5, 1.5],
+          "dir": [0.25, -0.25, -1.0],
+          "diffuse": [0.45, 0.48, 0.52]
+        }
+      ]
+    },
+    "dual": {
+      "bases": [
+        {
+          "name": "stand_link",
+          "pos": [-0.3375, 0.0125, 0.706]
+        },
+        {
+          "name": "left_link_base",
+          "pos": [-0.3374, 0.0676, 1.083]
+        },
+        {
+          "name": "right_link_base",
+          "pos": [-0.3374, -0.0424, 1.083]
+        }
+      ],
+      "table": {
+        "source": "model",
+        "top_z": 0.706,
+        "bounds": {
+          "x": [-0.50, 0.50],
+          "y": [-0.75, 0.75],
+          "z": [0.0, 0.706]
+        }
+      },
+      "workspace": {
+        "x": [0.05, 0.45],
+        "y": [-0.32, 0.32],
+        "z": [0.706, 1.00]
+      },
+      "camera": {
+        "name": "scene_cam",
+        "pos": [0.40, -1.20, 1.70],
+        "lookat": [0.10, 0.0, 0.82],
+        "fovy": 50.0
+      },
+      "lights": [
+        {
+          "name": "scene_key_light",
+          "type": "directional",
+          "pos": [0.4, -0.5, 2.5],
+          "dir": [-0.2, 0.25, -1.0],
+          "diffuse": [0.85, 0.85, 0.85]
+        },
+        {
+          "name": "scene_fill_light",
+          "type": "directional",
+          "pos": [-0.5, 0.5, 2.2],
+          "dir": [0.25, -0.25, -1.0],
+          "diffuse": [0.45, 0.48, 0.52]
+        }
+      ]
+    }
+  }
+}
