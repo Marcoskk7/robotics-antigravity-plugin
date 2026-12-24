@@ -2,13 +2,15 @@
 name: data-flywheel
 description: >-
   Robot- and task-agnostic data flywheel for MuJoCo: collect replay-verified
-  demonstration datasets (robomimic-layout HDF5) from any task, export them to
-  LeRobot or robomimic with rendered cameras, degrade datasets (action-label noise,
-  subsets, failed-demonstration mixing), train student policies with
-  pluggable methods, and evaluate them against a user-authored frozen judge.
-  Use when turning a simulation task into a dataset, training or evaluating a
-  student policy, or running degradation comparisons. Don't use for writing a
-  task judge or a task's scene/expert hooks.
+  demonstration datasets (robomimic-layout HDF5) from any task with built-in
+  physical admission checks (post-release settle and grasp/handoff
+  confirmation), export them to LeRobot or robomimic with rendered cameras,
+  degrade datasets (action-label noise, subsets, failed-demonstration mixing),
+  train student policies with pluggable methods, and evaluate them against a
+  user-authored frozen judge. Use when turning a simulation task into a
+  dataset, training or evaluating a student policy, or running degradation
+  comparisons. Don't use for writing a task judge or a task's scene/expert
+  hooks.
 metadata:
   publisher: marcos
 ---
@@ -53,8 +55,10 @@ task needs Robosuite / SimReady assets.
 | `scripts/lerobot_export.py` | Export one HDF5 file to local LeRobot `v3.0` (`observation.state`, `action`, `observation.images.<cam>` video, instruction as `task`, provenance + labels sidecars in `meta/`) |
 | `scripts/robomimic_obs_export.py` | robomimic `obs/` export with rendered cameras (pure-MuJoCo `dataset_states_to_obs.py`) |
 | `scripts/predicates.py` | Success-predicate implementations and `PREDICATES` registry (`contact` user-authored; other four agent-drafted pending user review); tests in `scripts/test_predicates.py` |
+| `scripts/physical_checks.py` | Task-agnostic physical admission checks: post-release settle (`release_settle`/`check_release_settle`), grasp hold (`hold_confirmed`/`contact_hold_confirmed`/`check_grasp_hold`/`check_contact_hold`), and handoff (`contact_released`/`check_contact_released`/`handoff_confirmed`); tests in `scripts/test_physical_checks.py` |
 | `scripts/test_flywheel.py` | Toy pendulum task (`TOY_TASK`, reused by the other tests) + pipeline tests |
-| `scripts/test_replay.py`, `scripts/test_lerobot_export.py`, `scripts/test_robomimic_obs_export.py` | Replay, LeRobot (official loader) and robomimic-structure tests |
+| `scripts/test_replay.py`, `scripts/test_physical_checks.py`, `scripts/test_lerobot_export.py`, `scripts/test_robomimic_obs_export.py` | Replay, physical admission, LeRobot (official loader) and robomimic-structure tests |
+| `references/admission-checks.md` | Physical admission contracts, thresholds, field mapping, handoff recipe, failure policy |
 | `references/dataset-format.md` | `foundry.robomimic_hdf5.v1` schema, robomimic field mapping, replay contract |
 | `references/lerobot-format.md` | HDF5 ↔ LeRobot feature mapping, cameras, provenance, round trip |
 | `references/robomimic-export.md` | robomimic observation export and differences from `dataset_states_to_obs.py` |
@@ -81,6 +85,15 @@ build = task.build()
 collect_dataset(task, seeds=range(200), path="data/clean.hdf5", build_result=build, progress=True)
 summary = verify_dataset_replay(task, build, "data/clean.hdf5")
 assert summary["pass_rate"] == 1.0, summary["rejections"]
+
+# 1b. Physical admission checks before any clean-success label or export
+from physical_checks import check_release_settle, check_contact_hold, phase_time
+arrays, _, _ = replay_file(task, build, "data/clean.hdf5", "demo_0")
+settle = check_release_settle(arrays, release_phase="release")
+grasp = check_contact_hold(
+    arrays, forces_field="finger_normal_force_n", start_phase="lift"
+)
+assert settle.passed and grasp.passed, (settle.reason, grasp.reason)
 
 # 2. Labels: score the *replayed* arrays with the user-authored frozen judge;
 #    store them in data/clean.labels.json, never inside the HDF5
@@ -114,6 +127,38 @@ export_lerobot("data/clean.hdf5", task, "data/exports/clean_lerobot",
                labels_path="data/clean.labels.json", build_result=build)
 ```
 
+## Physical admission checks (required for clean success)
+
+These apply to every task, including one-sentence requests such as "stack
+blocks with the xArm and export LeRobot"; run them on replayed episode arrays
+before labeling a demo successful, writing it to a clean dataset, or exporting
+it. Do not bypass a failure by editing asset appearance, mass, collision
+geometry, or friction — that needs user approval.
+
+- **Post-release settle:** after every object release, observe it for at
+  least `2.0 s`; linear speed must stay `< 2 mm/s` and displacement from the
+  first post-release sample `< 2 mm` (`release_settle` /
+  `check_release_settle`, defaults in the module). If the check fails, fix the
+  controller/retry, or mark the demo as an explicit failure (e.g.
+  `failure_type` in the failures file/labels sidecar); never export it as a
+  clean success. Extend the expert's post-release hold if the episode ends
+  before 2 s of observation.
+- **Grasp and handoff confirmation:** after every grasp and every two-arm
+  handoff, confirm the object is actually held before continuing or reporting
+  success. Use contact/grip force per pad group (`contact_hold_confirmed` /
+  `check_contact_hold`, all groups above `0.02 N`) and/or verify the object
+  moves with the gripper at fixed relative offset (`hold_confirmed` /
+  `check_grasp_hold`: relative drift `<= 10 mm`, object motion `>= 5 mm`). For
+  a handoff also confirm the sender released (`contact_released` /
+  `check_contact_released`) or separated (`handoff_confirmed`). If not held,
+  abort and retry at the grasp/handoff point; never continue the trajectory
+  empty-handed and report success. For multi-object tasks (e.g. stacking several
+  blocks), run the checks once per grasp, handoff, and release event using
+  explicit times.
+
+See [`references/admission-checks.md`](references/admission-checks.md) for
+thresholds, field mapping, and handoff wiring.
+
 ## Conventions that matter
 
 - **Datasets never contain task labels.** No `success` / `failure` / `reward`
@@ -140,7 +185,8 @@ export_lerobot("data/clean.hdf5", task, "data/exports/clean_lerobot",
 
 ```bash
 python -m pytest -q scripts/test_flywheel.py scripts/test_replay.py \
-    scripts/test_robomimic_obs_export.py scripts/test_lerobot_export.py
+    scripts/test_physical_checks.py scripts/test_robomimic_obs_export.py \
+    scripts/test_lerobot_export.py
 ```
 
 Requirements: `mujoco==4.1.0`, `h5py`, `numpy`, `torch`; the LeRobot exporter

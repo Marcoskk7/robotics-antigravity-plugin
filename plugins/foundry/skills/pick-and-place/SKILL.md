@@ -57,7 +57,28 @@ hand-roll a Z-probe**.
      thin shafts) and verify twice with `verify_grasp(...)` (**post-close** and
      **post-lift**); if `grasped` is `False`, **abort and retry** rather than
      continuing to transit.
+   - **Confirm every grasp and handoff before moving on:** after closing, and
+     again after the lift/transfer or after a two-arm handoff, verify the
+     object is actually held (pad contact/force on every pad group, or the
+     object stays at fixed relative offset and moves with the gripper). For a
+     handoff, also confirm the sender released the object. If not held,
+     **abort or retry at the grasp/handoff point**; never continue the
+     trajectory empty-handed and report success. Reusable checks and their
+     thresholds live in
+     [`../data-flywheel/scripts/physical_checks.py`](../data-flywheel/scripts/physical_checks.py)
+     (`contact_hold_confirmed`, `hold_confirmed`, `contact_released`,
+     `handoff_confirmed`).
 4. **Place, Vertical Retreat & Retry Cap**:
    - Descend vertically to placement height, release gently, **retreat
      vertically first**, and confirm settled placement in a compact `.jpg`.
+   - **Verify post-release settle before reporting success or exporting:**
+     after release, keep observing for at least `2 s`; the object must stay
+     below `2 mm/s` with less than `2 mm` displacement from its release pose.
+     If the object drifts or cannot be observed for `2 s`, fix/retry the
+     placement or mark the episode failed — do not report it as a clean
+     success or export it as a clean sample. Do not mask drift by editing
+     asset appearance, mass, collision geometry, or friction without user
+     approval. Use `release_settle` / `check_release_settle` in
+     [`../data-flywheel/scripts/physical_checks.py`](../data-flywheel/scripts/physical_checks.py)
+     when collecting demonstrations.
    - Cap retries at `<= 3` (flushing frames and re-localizing live each try).
