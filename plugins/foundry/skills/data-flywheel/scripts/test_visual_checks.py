@@ -317,3 +317,243 @@ def test_replay_integration_and_compose_renders_zero_physics_mutation(tmp_path):
     assert report["max_error"] == 0.0
     assert frames["front_cam"].shape == (5, 64, 64, 3)
     assert vis_result.passed
+
+
+def test_image_size_validation_and_external_renderer_size_mismatch():
+    model = _build_scene()
+    bad_cfg = VisualCheckConfig(
+        targets=(VisualTarget(name="obj", bodies=("target_obj",)),),
+        cameras=("front_cam",),
+        image_size=(0, 64),
+    )
+    with pytest.raises(ValueError, match="image_size must be positive"):
+        VisualValidityTracker(model, bad_cfg)
+
+    cfg = VisualCheckConfig(
+        targets=(VisualTarget(name="obj", bodies=("target_obj",)),),
+        cameras=("front_cam",),
+        image_size=(96, 96),
+    )
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    renderer = mujoco.Renderer(model, 64, 64)
+    tracker = VisualValidityTracker(model, cfg, renderer=renderer)
+    try:
+        with pytest.raises(ValueError, match="renderer output size"):
+            tracker(model, data, 0)
+    finally:
+        tracker.close()
+        renderer.close()
+
+
+def test_bytes_phase_names_and_abnormal_primary_occluder():
+    records = [
+        {
+            "step": i,
+            "time_s": i * 0.02,
+            "eef_contact": {"obj": False},
+            "cameras": {
+                "cam_a": {
+                    "arm_frame_occupancy": 0.0,
+                    "targets": {
+                        "obj": {
+                            "px_visib": 0,
+                            "px_amodal": 100,
+                            "visib_fract": 0.0,
+                            "occluder": "arm_body" if i >= 4 else "eef",
+                            "used_amodal": True,
+                        }
+                    },
+                },
+                "cam_b": {
+                    "arm_frame_occupancy": 0.0,
+                    "targets": {
+                        "obj": {
+                            "px_visib": 0,
+                            "px_amodal": 100,
+                            "visib_fract": 0.0,
+                            "occluder": "arm_body",
+                            "used_amodal": True,
+                        }
+                    },
+                },
+            },
+        }
+        for i in range(6)
+    ]
+    cfg = VisualCheckConfig(
+        targets=(VisualTarget(name="obj", bodies=("target_obj",)),),
+        cameras=("cam_a", "cam_b"),
+        eef_exempt_phases=("grasp",),
+        exempt_eef_on_contact=False,
+        max_abnormal_invisible_duration_s=0.02,
+    )
+    phases = np.array([b"grasp"] * 4 + [b"lift"] * 2, dtype="S")
+    res = evaluate_episode_visibility(records, cfg, control_dt=0.02, phase_names=phases)
+    assert not res.passed
+    # First 4 frames should pick cam_a (exempt eef) over cam_b (arm_body),
+    # leaving only the last 2 frames abnormal with primary_occluder == "arm_body".
+    assert res.values["obj_max_abnormal_invisible_duration_s"] == pytest.approx(2 * 0.02)
+    assert res.diagnostics["targets"]["obj"]["union"]["primary_occluder"] == "arm_body"
+
+    # When both views are visible, exemption must NOT let a 0.20 eef view beat a 1.0 clear view.
+    both_vis = [
+        {
+            "step": 0,
+            "time_s": 0.0,
+            "eef_contact": {"obj": True},
+            "cameras": {
+                "cam_a": {
+                    "arm_frame_occupancy": 0.0,
+                    "targets": {
+                        "obj": {
+                            "px_visib": 20,
+                            "px_amodal": 100,
+                            "visib_fract": 0.20,
+                            "occluder": "eef",
+                            "used_amodal": True,
+                        }
+                    },
+                },
+                "cam_b": {
+                    "arm_frame_occupancy": 0.0,
+                    "targets": {
+                        "obj": {
+                            "px_visib": 100,
+                            "px_amodal": 100,
+                            "visib_fract": 1.0,
+                            "occluder": "none",
+                            "used_amodal": False,
+                        }
+                    },
+                },
+            },
+        }
+    ]
+    res_vis = evaluate_episode_visibility(both_vis, cfg, control_dt=0.02, phase_names=["grasp"])
+    assert res_vis.passed
+    assert res_vis.values["obj_mean_visib_fract"] == pytest.approx(1.0)
+
+
+def test_orthographic_ray_probe_uses_parallel_rays():
+    # Place an orthographic camera looking along +Y, target at x=0.5, and an arm blocker
+    # directly in front of x=0.5 (at y=-0.3) so parallel rays hit arm_body, whereas
+    # converging rays from cam_pos=(0,-1,0.5) would miss the small blocker at x=0.5!
+    xml = """
+    <mujoco>
+      <worldbody>
+        <camera name="ortho_cam" pos="0 -1.0 0.5" xyaxes="1 0 0 0 0 1" projection="orthographic" fovy="1.5"/>
+        <body name="arm_root" pos="0.5 -0.3 0.5">
+          <geom name="arm_small" type="box" size="0.06 0.02 0.06"/>
+        </body>
+        <body name="target_obj" pos="0.5 0.0 0.5">
+          <geom name="target_box" type="box" size="0.05 0.05 0.05"/>
+        </body>
+      </worldbody>
+    </mujoco>
+    """
+    model = mujoco.MjModel.from_xml_string(xml)
+    cfg = VisualCheckConfig(
+        targets=(VisualTarget(name="obj", bodies=("target_obj",)),),
+        cameras=("ortho_cam",),
+        image_size=(64, 64),
+        arm_bodies=("arm_root",),
+    )
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    tracker = VisualValidityTracker(model, cfg)
+    try:
+        tracker(model, data, 0)
+        recs = tracker.take()
+    finally:
+        tracker.close()
+    assert recs[0]["cameras"]["ortho_cam"]["targets"]["obj"]["occluder"] == "arm_body"
+
+
+def test_frustum_orthographic_and_exact_plane_margin():
+    from visual_checks import _frustum_status, _target_in_eef_contact
+
+    cam_pos = np.zeros(3)
+    cam_rot = np.eye(3)
+    # Orthographic camera never skips amodal via perspective frustum bounds.
+    assert _frustum_status(
+        cam_pos, cam_rot, 50.0, 100, 100, np.array([5.0, 0.0, -1.0]), 0.1, orthographic=True
+    ) == (False, False)
+
+    # Sphere at depth=1, fovy=90 (tan_y=tan_x=1, hypot=sqrt(2)), radius=0.1:
+    # center x=1.12 is beyond lim_x+r (1.10) but still intersects plane since
+    # lim_x + r*sqrt(2) ~= 1.1414 -> must NOT be classified completely_outside.
+    outside, inside = _frustum_status(
+        cam_pos, cam_rot, 90.0, 100, 100, np.array([1.12, 0.0, -1.0]), 0.1
+    )
+    assert (outside, inside) == (False, False)
+
+    # Non-touching margin contact (dist > 1e-4) must not trigger eef exemption.
+    class _Contact:
+        def __init__(self, g1, g2, dist):
+            self.geom1, self.geom2, self.dist = g1, g2, dist
+
+    class _Data:
+        def __init__(self, contacts):
+            self.contact = contacts
+            self.ncon = len(contacts)
+
+    assert not _target_in_eef_contact(_Data([_Contact(1, 2, 0.005)]), frozenset({1}), frozenset({2}))
+    assert _target_in_eef_contact(_Data([_Contact(1, 2, 0.0)]), frozenset({1}), frozenset({2}))
+
+
+def test_verify_dataset_visibility_isolates_replay_error(tmp_path):
+    import h5py
+
+    def build():
+        spec = mujoco.MjSpec.from_string(SCENE_XML)
+        return spec.compile(), None, {"model_xml": spec.to_xml()}
+
+    def initialize(model, robot, properties, seed):
+        data = mujoco.MjData(model)
+        data.qpos[:] = [1.5, 1.5, 0.0]
+        data.ctrl[:] = data.qpos[:]
+        mujoco.mj_forward(model, data)
+        return data, {"seed": seed}
+
+    def expert(model, data, robot, properties, scene):
+        for _ in range(4):
+            yield ExpertStep(name="hold", ctrl=np.array([1.5, 1.5, 0.0]))
+
+    def state(model, data, robot):
+        return {"qpos": data.qpos.copy(), "qvel": data.qvel.copy(), "time_s": data.time}
+
+    task = Task(
+        name="synthetic-replay-err",
+        instruction="observe the green sphere",
+        control_dt=0.02,
+        build=build,
+        initialize=initialize,
+        expert=expert,
+        state=state,
+        cameras=("front_cam",),
+        asset_revisions={"synthetic": "v1"},
+    )
+    built = task.build()
+    hdf5_path = tmp_path / "demos_err.hdf5"
+    collect_dataset(task, [0, 1], hdf5_path, build_result=built)
+    # Tamper demo_0's state at step 2 so replay_file fails mid-episode.
+    with h5py.File(hdf5_path, "r+") as f:
+        f["data/demo_0/states"][2] += 1.0
+
+    config = VisualCheckConfig(
+        targets=(VisualTarget(name="obj", bodies=("target_obj",)),),
+        cameras=("front_cam",),
+        image_size=(64, 64),
+        arm_bodies=("arm_root",),
+    )
+    summary = verify_dataset_visibility(task, built, hdf5_path, config)
+    assert summary["episodes"] == 2
+    assert summary["accepted"] == 1
+    assert summary["rejected"] == 1
+    assert summary["rejections"][0]["demo"] == "demo_0"
+    assert summary["rejections"][0]["reason"].startswith("replay_error:")
+    # demo_1 must have exactly 4 frames (no leaked partial frames from demo_0).
+    demo1 = [e for e in summary["episodes_summary"] if e["demo"] == "demo_1"][0]
+    assert demo1["passed"]
+    assert demo1["values"]["num_frames"] == 4.0

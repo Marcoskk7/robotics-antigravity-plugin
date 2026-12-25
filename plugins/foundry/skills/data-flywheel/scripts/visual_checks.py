@@ -25,6 +25,7 @@ them first.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -34,7 +35,7 @@ import numpy as np
 
 from dataset import list_demos, read_meta
 from physical_checks import CheckResult
-from replay import replay_file
+from replay import ReplayError, replay_file
 from task import Task
 
 DEFAULT_MIN_PIXELS = 1
@@ -75,7 +76,7 @@ class VisualCheckConfig:
     min_visib_fract: float = DEFAULT_MIN_VISIB_FRACT
     eef_exempt_phases: tuple[str, ...] = ()
     exempt_eef_on_contact: bool = True
-    ray_precheck: bool = True
+    ray_precheck: bool = True  # Fast approximate skip of amodal render; set False for exact partial-occlusion ratios.
     # Optional v2 gating thresholds (None = record only, do not reject in v1).
     min_visible_frame_ratio: float | None = None
     max_invisible_duration_s: float | None = None
@@ -186,8 +187,16 @@ def _target_sample_points(
         r = float(model.geom_rbound[gid])
         pts.append(c)
         if r > 1e-4:
-            # 6 surface probes along world axes scaled slightly inside bounding sphere.
-            off = 0.55 * r
+            # Keep 6 axis probes strictly inside the geom's own extent so
+            # resting objects do not poke probes into a supporting table.
+            off = 0.35 * r
+            gtype = int(model.geom_type[gid])
+            if gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
+                off = 0.45 * float(np.min(model.geom_size[gid]))
+            elif gtype in (int(mujoco.mjtGeom.mjGEOM_CYLINDER), int(mujoco.mjtGeom.mjGEOM_CAPSULE)):
+                off = 0.45 * float(min(model.geom_size[gid, 0], model.geom_size[gid, 1]))
+            elif gtype == int(mujoco.mjtGeom.mjGEOM_SPHERE):
+                off = 0.45 * float(model.geom_size[gid, 0])
             for axis in range(3):
                 for sign in (-1.0, 1.0):
                     p = c.copy()
@@ -209,25 +218,31 @@ def _frustum_status(
     width: int,
     center_world: np.ndarray,
     radius: float,
+    *,
+    znear: float = 1e-3,
+    orthographic: bool = False,
 ) -> tuple[bool, bool]:
     """Return ``(completely_outside, completely_inside)`` for a target bounding sphere.
 
     MuJoCo camera convention: ``-z`` forward, ``+x`` right, ``+y`` up.
     """
+    if orthographic:
+        return False, False
     rel = cam_rot.T @ (center_world - cam_pos)
     depth = float(-rel[2])
-    if depth + radius <= 1e-4:
+    if depth + radius <= znear:
         return True, False
     tan_y = float(np.tan(np.deg2rad(fovy_deg) * 0.5))
     tan_x = tan_y * (width / float(height))
-    # Angular margin from sphere radius along camera axes.
-    if depth <= 1e-4:
+    if depth <= znear:
         return False, False
     lim_x = depth * tan_x
     lim_y = depth * tan_y
+    margin_x = radius * math.hypot(1.0, tan_x)
+    margin_y = radius * math.hypot(1.0, tan_y)
     abs_x, abs_y = abs(float(rel[0])), abs(float(rel[1]))
-    completely_outside = (abs_x - radius > lim_x) or (abs_y - radius > lim_y)
-    completely_inside = (depth - radius > 1e-3) and (abs_x + radius < lim_x) and (abs_y + radius < lim_y)
+    completely_outside = (abs_x - margin_x > lim_x) or (abs_y - margin_y > lim_y)
+    completely_inside = (depth - radius > znear) and (abs_x + margin_x < lim_x) and (abs_y + margin_y < lim_y)
     return completely_outside, completely_inside
 
 
@@ -243,6 +258,9 @@ def _ray_probe(
     target_set: frozenset[int],
     eef_set: frozenset[int],
     arm_set: frozenset[int],
+    *,
+    znear: float = 1e-3,
+    orthographic: bool = False,
 ) -> tuple[bool, bool, str]:
     """Cast lightweight ``mj_ray`` probes from camera to target.
 
@@ -252,29 +270,45 @@ def _ray_probe(
     """
     points, radius = _target_sample_points(model, data, target_geom_ids)
     outside, inside = _frustum_status(
-        cam_pos, cam_rot, fovy_deg, height, width, points[0], radius
+        cam_pos,
+        cam_rot,
+        fovy_deg,
+        height,
+        width,
+        points[0],
+        radius,
+        znear=znear,
+        orthographic=orthographic,
     )
     if outside:
         return False, True, "out_of_fov"
 
     geom_out = np.zeros(1, dtype=np.int32)
-    hits_target = 0
     blocker_counts = {"eef": 0, "arm_body": 0, "env": 0}
     total_rays = 0
+    ortho_dir = -cam_rot[:, 2]
     for pt in points:
-        vec = pt - cam_pos
-        dist = float(np.linalg.norm(vec))
-        if dist <= 1e-5:
-            continue
-        direction = vec / dist
+        if orthographic:
+            dist = float((pt - cam_pos) @ ortho_dir)
+            if dist <= 1e-5:
+                continue
+            origin = pt - ortho_dir * dist
+            direction = ortho_dir
+        else:
+            vec = pt - cam_pos
+            dist = float(np.linalg.norm(vec))
+            if dist <= 1e-5:
+                continue
+            origin = cam_pos
+            direction = vec / dist
         total_rays += 1
         # Test the same geom groups that MuJoCo's default MjvOption renders (0, 1, 2).
         hit_dist = float(
-            mujoco.mj_ray(model, data, cam_pos, direction, _VISIBLE_GEOMGROUP, 1, -1, geom_out)
+            mujoco.mj_ray(model, data, origin, direction, _VISIBLE_GEOMGROUP, 1, -1, geom_out)
         )
         hit_gid = int(geom_out[0])
         if hit_gid in target_set or hit_dist < 0.0 or hit_dist >= dist * (1.0 - _RAY_REL_MARGIN) - _RAY_SELF_TOL:
-            hits_target += 1
+            continue
         elif hit_gid in eef_set:
             blocker_counts["eef"] += 1
         elif hit_gid in arm_set:
@@ -329,6 +363,8 @@ def _target_in_eef_contact(
         return False
     for idx in range(int(data.ncon)):
         c = data.contact[idx]
+        if float(c.dist) > 1e-4:
+            continue
         g1, g2 = int(c.geom1), int(c.geom2)
         if (g1 in target_set and g2 in eef_set) or (g2 in target_set and g1 in eef_set):
             return True
@@ -371,11 +407,15 @@ class VisualValidityTracker:
 
         self.cam_ids: dict[str, int] = {}
         self.cam_fovy: dict[str, float] = {}
+        self.cam_ortho: dict[str, bool] = {}
         for name in cam_names:
             cid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name)
             if cid < 0:
                 raise ValueError(f"camera {name!r} not found in the model")
             self.cam_ids[name] = int(cid)
+            self.cam_ortho[name] = (
+                int(model.cam_projection[cid]) == int(mujoco.mjtProjection.mjPROJ_ORTHOGRAPHIC)
+            )
             sensor_y = float(model.cam_sensorsize[cid, 1])
             focal_y = float(model.cam_intrinsic[cid, 1])
             if sensor_y > 0.0 and focal_y > 0.0:
@@ -388,7 +428,10 @@ class VisualValidityTracker:
         self.config = config
         self.cameras = cam_names
         self.height, self.width = int(config.image_size[0]), int(config.image_size[1])
+        if self.height <= 0 or self.width <= 0:
+            raise ValueError(f"image_size must be positive, got {config.image_size!r}")
         self.total_pixels = self.height * self.width
+        self.znear = max(1e-4, float(model.vis.map.znear * model.stat.extent))
 
         # Resolve semantic geom sets with clean precedence: target > eef > arm_body.
         self.target_geoms: dict[str, frozenset[int]] = {}
@@ -431,15 +474,7 @@ class VisualValidityTracker:
         self.arm_lut = _geom_lut(model.ngeom, self.arm_geoms)
 
         self._owns_renderer = renderer is None
-        if renderer is None:
-            try:
-                self.renderer = mujoco.Renderer(model, self.height, self.width)
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(
-                    f"offscreen rendering failed ({exc}); set MUJOCO_GL=egl or osmesa on headless hosts"
-                ) from exc
-        else:
-            self.renderer = renderer
+        self.renderer = mujoco.Renderer(model, self.height, self.width) if renderer is None else renderer
 
         self._records: list[dict[str, Any]] = []
 
@@ -458,8 +493,10 @@ class VisualValidityTracker:
                 cam_rot = data.cam_xmat[cid].reshape(3, 3).copy()
                 self.renderer.update_scene(data, camera=cam)
                 seg = self.renderer.render()
-                if seg.ndim != 3 or seg.shape[2] != 2 or seg.dtype.kind not in "iu":
-                    raise RuntimeError("MuJoCo renderer did not return native integer segmentation")
+                if seg.shape[:2] != (self.height, self.width):
+                    raise ValueError(
+                        f"renderer output size {seg.shape[:2]} != config.image_size {(self.height, self.width)}"
+                    )
                 ids = seg[..., 0]
                 valid = (seg[..., 1] == geom_type) & (ids >= 0) & (ids < model.ngeom)
                 valid_ids = ids[valid]
@@ -488,6 +525,8 @@ class VisualValidityTracker:
                         tset,
                         self.eef_geoms,
                         self.arm_geoms,
+                        znear=self.znear,
+                        orthographic=self.cam_ortho[cam],
                     )
 
                     used_amodal = False
@@ -611,6 +650,7 @@ def _summarise_stream(
     abnormal_invisible_flags: list[bool] = []
     visib_fracts: list[float] = []
     occluder_counts: dict[str, int] = {}
+    abnormal_occluder_counts: dict[str, int] = {}
     amodal_calls = 0
 
     for i, obs in enumerate(frames):
@@ -628,6 +668,8 @@ def _summarise_stream(
             )
             abnormal_invisible_flags.append(not exempt)
             occluder_counts[occ] = occluder_counts.get(occ, 0) + 1
+            if not exempt:
+                abnormal_occluder_counts[occ] = abnormal_occluder_counts.get(occ, 0) + 1
         else:
             abnormal_invisible_flags.append(False)
         visib_fracts.append(float(obs["visib_fract"]))
@@ -637,8 +679,9 @@ def _summarise_stream(
     vis_count = sum(visible_flags)
     max_inv_frames, max_inv_s, inv_start = _max_consecutive_duration(invisible_flags, dt_s)
     max_abn_frames, max_abn_s, abn_start = _max_consecutive_duration(abnormal_invisible_flags, dt_s)
+    primary_counts = abnormal_occluder_counts or occluder_counts
     primary_occluder = (
-        max(occluder_counts, key=occluder_counts.__getitem__) if occluder_counts else "none"
+        max(primary_counts, key=primary_counts.__getitem__) if primary_counts else "none"
     )
     worst_idx = abn_start if abn_start >= 0 else (inv_start if inv_start >= 0 else int(np.argmin(visib_fracts)))
     return {
@@ -686,7 +729,11 @@ def evaluate_episode_visibility(
     n = len(records)
     if phase_names is not None and len(phase_names) != n:
         raise ValueError(f"phase_names length {len(phase_names)} != records length {n}")
-    phases: list[str | None] = [str(p) for p in phase_names] if phase_names is not None else [None] * n
+    phases: list[str | None] = (
+        [p.decode("utf-8") if isinstance(p, (bytes, np.bytes_)) else str(p) for p in phase_names]
+        if phase_names is not None
+        else [None] * n
+    )
     cameras = tuple(records[0]["cameras"].keys())
     exempt_phases = frozenset(config.eef_exempt_phases)
 
@@ -694,7 +741,7 @@ def evaluate_episode_visibility(
         cam: float(max(r["cameras"][cam]["arm_frame_occupancy"] for r in records))
         for cam in cameras
     }
-    max_arm_occ = max(per_camera_arm_occ.values()) if per_camera_arm_occ else 0.0
+    max_arm_occ = max(per_camera_arm_occ.values())
 
     conditions: dict[str, bool] = {}
     values: dict[str, float] = {
@@ -728,22 +775,24 @@ def evaluate_episode_visibility(
             cam_stats[cam] = stats
             total_amodal_fracs.append(stats["amodal_render_fraction"])
 
-        # Multi-view union: per frame pick the camera with highest visible fraction.
+        # Multi-view union: per frame pick the visible camera with highest
+        # visible fraction; only on all-invisible frames prefer an exempted eef view.
         union_frames: list[dict[str, Any]] = []
         union_best_cam: list[str] = []
-        for r in records:
-            best_cam = max(
-                cameras,
-                key=lambda c: (
-                    _is_frame_visible(
-                        r["cameras"][c]["targets"][tname],
-                        config.min_pixels,
-                        config.min_visib_fract,
-                    ),
-                    float(r["cameras"][c]["targets"][tname]["visib_fract"]),
-                    int(r["cameras"][c]["targets"][tname]["px_visib"]),
-                ),
-            )
+        for idx, r in enumerate(records):
+            def _cam_key(c: str) -> tuple[bool, bool, float, int]:
+                obs = r["cameras"][c]["targets"][tname]
+                vis = _is_frame_visible(obs, config.min_pixels, config.min_visib_fract)
+                exempt_tie = (not vis) and _is_eef_exempt(
+                    str(obs["occluder"]),
+                    phase=phases[idx],
+                    in_eef_contact=eef_contacts[idx],
+                    exempt_phases=exempt_phases,
+                    exempt_on_contact=config.exempt_eef_on_contact,
+                )
+                return (vis, exempt_tie, float(obs["visib_fract"]), int(obs["px_visib"]))
+
+            best_cam = max(cameras, key=_cam_key)
             union_best_cam.append(best_cam)
             union_frames.append(r["cameras"][best_cam]["targets"][tname])
 
@@ -880,9 +929,7 @@ def evaluate_episode_visibility(
                 }
             )
 
-    values["amodal_render_fraction"] = (
-        float(np.mean(total_amodal_fracs)) if total_amodal_fracs else 0.0
-    )
+    values["amodal_render_fraction"] = float(np.mean(total_amodal_fracs))
     passed = all(conditions.values())
     reason = "ok" if passed else ";".join(reason_tags)
     return VisualCheckResult(
@@ -919,20 +966,35 @@ def verify_dataset_visibility(
     episodes_summary: list[dict[str, Any]] = []
     try:
         for name in names:
-            arrays, _, demo = replay_file(task, build_result, path, name, meta, render=tracker)
+            try:
+                arrays, _, demo = replay_file(task, build_result, path, name, meta, render=tracker)
+                records = tracker.take()
+            except ReplayError as exc:
+                tracker.take()
+                entry = {
+                    "demo": name,
+                    "seed": None,
+                    "passed": False,
+                    "reason": f"replay_error:{exc.reason}",
+                    "values": {},
+                    "failures": [{"condition": "replay", "reason": exc.reason, "step": exc.step}],
+                }
+                episodes_summary.append(entry)
+                rejections.append(entry)
+                continue
             result = evaluate_episode_visibility(
-                tracker.take(),
+                records,
                 config,
                 control_dt=task.control_dt,
                 phase_names=arrays.get("phase_name"),
             )
             entry = {
                 "demo": name,
-                "seed": int(demo["ep_meta"]["seed"]),
+                "seed": demo["ep_meta"].get("seed"),
                 "passed": result.passed,
                 "reason": result.reason,
                 "values": dict(result.values),
-                "failures": list(result.diagnostics.get("failures", [])),
+                "failures": list(result.diagnostics["failures"]),
             }
             episodes_summary.append(entry)
             if not result.passed:

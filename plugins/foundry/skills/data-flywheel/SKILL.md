@@ -168,15 +168,18 @@ camera obstructions (robot arm shell blocking the lens) and invisible target
 objects before training:
 
 - Uses MuJoCo native segmentation to compute per-frame modal/amodal visible
-  fraction (`visib_fract`), with a fast CPU frustum + `mj_ray` precheck that
-  skips the target-only amodal pass on clearly unoccluded or out-of-FOV frames.
+  fraction (`visib_fract`), with an optional approximate CPU frustum + `mj_ray`
+  precheck (`ray_precheck=True`) that skips the target-only amodal pass on
+  clearly unoccluded or out-of-FOV frames (set `ray_precheck=False` when exact
+  pixel-level partial-occlusion fractions are required).
 - Classifies occluders (`eef`, `arm_body`, `env`) via `mj_ray` so expected
   gripper/finger grasp occlusion can be exempted by `eef_exempt_phases` or
   physical contact, and tracks `arm_frame_occupancy` from the same modal pass.
 - Segmentation images are never saved to disk or written into datasets. By
-  default (v1), only `required_visible` targets that are completely invisible
-  across all cameras fail admission; stricter ratio, consecutive-invisible
-  duration, and arm-occupancy limits are opt-in.
+  default (v1), only `required_visible` targets that never meet the configured
+  visibility threshold (`min_pixels` and `min_visib_fract`, default `0.10`) on
+  any frame across all cameras fail admission; stricter ratio, consecutive-
+  invisible duration, and arm-occupancy limits are opt-in.
 - On failure, inspect `result.reason` and `result.diagnostics["failures"]`
   (target, primary occluder, worst camera, step, and phase) to decide whether
   to adjust camera placement, fix the trajectory, or reject the seed.
