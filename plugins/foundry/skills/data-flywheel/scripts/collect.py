@@ -37,6 +37,7 @@ def model_xml(properties: Mapping[str, Any]) -> str:
 def dataset_meta(task: Task, build_result: BuildResult) -> dict[str, Any]:
     """``data.attrs["foundry_meta"]`` content for ``task`` and its built model."""
     model, robot, _ = build_result
+    control_ratio(task, model)
     extras = dict(task.manifest_extras(model, robot)) if task.manifest_extras is not None else {}
     return {
         "task": task.name,
@@ -47,7 +48,7 @@ def dataset_meta(task: Task, build_result: BuildResult) -> dict[str, Any]:
         "state_spec": int(STATE_SPEC),
         "state_layout": state_layout(model),
         "dimensions": [model.nq, model.nv, model.nu],
-        "control_dt_s": task.control_dt,
+        "control_dt_s": float(task.control_dt),
         "physics_dt_s": float(model.opt.timestep),
         "actuator_names": [model.actuator(i).name for i in range(model.nu)],
         "geometry_names": [model.geom(i).name for i in range(model.ngeom)],
@@ -72,7 +73,7 @@ def env_args(task: Task, build_result: BuildResult) -> dict[str, Any]:
         "env_type": ENV_TYPE,
         "env_kwargs": {
             "instruction": require_instruction(task),
-            "control_dt_s": task.control_dt,
+            "control_dt_s": float(task.control_dt),
             "build_properties": {k: v for k, v in properties.items() if k != MODEL_XML_KEY},
             "asset_revisions": dict(task.asset_revisions),
         },

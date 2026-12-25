@@ -9,7 +9,7 @@ from typing import Any, Callable, Mapping, Sequence
 import mujoco
 import numpy as np
 
-from replay import integration_state
+from replay import control_ratio, integration_state
 from task import Task, default_pack
 
 Policy = Callable[[int, Any, Any, Any, dict[str, Any], Mapping[str, Any]], np.ndarray]
@@ -29,6 +29,7 @@ def rollout(
     ctrl array applied at that step.
     """
     model, robot, properties = build_result or task.build()
+    ratio = control_ratio(task, model)
     data, scene = task.initialize(model, robot, properties, seed)
     initial_qpos, initial_qvel = data.qpos.copy(), data.qvel.copy()
     initial_state = integration_state(model, data)
@@ -37,7 +38,7 @@ def rollout(
     for step in range(steps):
         data.ctrl[:] = policy(step, model, data, robot, scene, states[-1])
         controls.append(data.ctrl.copy())
-        for _ in range(round(task.control_dt / model.opt.timestep)):
+        for _ in range(ratio):
             mujoco.mj_step(model, data)
         mujoco.mj_forward(model, data)
         states.append(dict(task.state(model, data, robot)))

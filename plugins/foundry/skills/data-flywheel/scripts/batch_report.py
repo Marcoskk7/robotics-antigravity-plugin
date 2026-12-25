@@ -35,7 +35,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from dataset import STATE_SPEC, read_demo, read_meta
 from evaluate import wilson
-from replay import replay_demo
+from replay import control_substeps, replay_demo
 from task import Task
 
 FRAME_WIDTH = 240
@@ -152,6 +152,7 @@ def replay_frames(
     For closed-loop rollouts that are not stored as HDF5 demos; each rendered
     frame's ``qpos`` must match ``arrays['qpos']``.
     """
+    ratio = control_substeps(control_dt, float(model.opt.timestep))
     ctrl = np.asarray(arrays["ctrl"])
     wanted = _wanted(indices, len(ctrl))
     recorded_qpos = np.asarray(arrays["qpos"])
@@ -161,7 +162,6 @@ def replay_frames(
     )
     mujoco.mj_forward(model, data)
     vcam = _free_camera(camera)
-    ratio = round(control_dt / model.opt.timestep)
     frames: dict[int, np.ndarray] = {}
     with mujoco.Renderer(model, height=height, width=width) as renderer:
         for index in range(wanted[-1] + 1):

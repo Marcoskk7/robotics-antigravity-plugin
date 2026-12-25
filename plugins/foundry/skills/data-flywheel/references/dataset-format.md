@@ -88,11 +88,15 @@ scoring, student loading, exporters, admission check) replays through
 
 1. structural checks: `mujoco_version`, `task`, `asset_revisions`,
    `state_spec`, `state_layout`, `dimensions`, state width, `control_dt_s`
-   and `physics_dt_s` must match the current `Task.build()`;
-2. `mj_setState(states[0])`, `mj_forward`;
+   and `physics_dt_s` must match the current `Task.build()`, and
+   `control_dt_s` must be a positive integer multiple of `physics_dt_s`
+   within `1e-9` relative tolerance (`non_integer_control_ratio` otherwise);
+2. `mj_setState(states[0])`, `mj_forward` (and `data.time` must be finite);
 3. for each `t`: record `task.state`, optionally render, write
-   `actions[t]` to `ctrl`, `mj_step × round(control_dt / timestep)`,
-   `mj_forward`, compare the full integration state with `states[t + 1]`
+   `actions[t]` to `ctrl`, execute exact `control_substeps(control_dt, timestep)`
+   calls to `mj_step`, `mj_forward`, verify simulation time matches
+   `initial_time + (t + 1) * control_dt` (`simulation_time_drift` otherwise),
+   and compare the full integration state with `states[t + 1]`
    (`final_state` after the last step); any error `>= 1e-12` raises
    `ReplayError` with the step index;
 4. return the task array dict (`task.pack` + `ctrl`, `phase_id`,
