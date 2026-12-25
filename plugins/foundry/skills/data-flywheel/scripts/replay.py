@@ -15,6 +15,7 @@ per-episode npz files (minus the dropped ``model_sha256`` scalar), so task
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -25,6 +26,9 @@ from dataset import STATE_SPEC, list_demos, read_demo, read_meta, state_layout
 from task import Task, default_pack
 
 DEFAULT_THRESHOLD = 1e-12
+CONTROL_RATIO_REL_TOL = 1e-9
+SIMULATION_TIME_REL_TOL = 1e-7
+SIMULATION_TIME_ABS_TOL = 1e-9
 RenderFn = Callable[[Any, Any, int], None]
 
 
@@ -43,8 +47,53 @@ def integration_state(model: Any, data: Any) -> np.ndarray:
     return state
 
 
+def control_substeps(
+    control_dt: float,
+    physics_dt: float,
+    *,
+    rel_tol: float = CONTROL_RATIO_REL_TOL,
+) -> int:
+    """Return exact integer physics substeps per control step, or raise ValueError.
+
+    Prevents silent rounding when ``control_dt`` is not a positive integer
+    multiple of ``physics_dt`` (which would otherwise pass collect/replay
+    comparison while advancing simulation time at a different rate than declared).
+    """
+    if (
+        isinstance(control_dt, (bool, np.bool_))
+        or isinstance(physics_dt, (bool, np.bool_))
+        or not isinstance(control_dt, (int, float, np.floating, np.integer))
+        or not isinstance(physics_dt, (int, float, np.floating, np.integer))
+    ):
+        raise ValueError(
+            f"control_dt ({control_dt!r}) and physics_dt ({physics_dt!r}) must be positive finite numbers"
+        )
+    try:
+        cdt, pdt = float(control_dt), float(physics_dt)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"control_dt ({control_dt!r}) and physics_dt ({physics_dt!r}) must be positive finite numbers"
+        ) from exc
+    if not (math.isfinite(cdt) and cdt > 0.0 and math.isfinite(pdt) and pdt > 0.0):
+        raise ValueError(
+            f"control_dt ({control_dt!r}) and physics_dt ({physics_dt!r}) must be positive finite numbers"
+        )
+    raw = cdt / pdt
+    if not math.isfinite(raw):
+        raise ValueError(
+            f"control_dt ({cdt}) / physics_dt ({pdt}) overflows finite ratio"
+        )
+    ratio = round(raw)
+    if ratio < 1 or not math.isclose(ratio * pdt, cdt, rel_tol=rel_tol, abs_tol=0.0):
+        raise ValueError(
+            f"control_dt ({cdt}) must be a positive integer multiple of physics_dt ({pdt}); "
+            f"got ratio={raw}"
+        )
+    return int(ratio)
+
+
 def control_ratio(task: Task, model: Any) -> int:
-    return round(task.control_dt / model.opt.timestep)
+    return control_substeps(task.control_dt, float(model.opt.timestep))
 
 
 def assemble_arrays(
@@ -104,7 +153,23 @@ def check_compatible(task: Task, model: Any, meta: Mapping[str, Any], width: int
         raise ReplayError("dimension_mismatch")
     if width != mujoco.mj_stateSize(model, STATE_SPEC):
         raise ReplayError("state_width_mismatch")
-    if meta.get("physics_dt_s") != float(model.opt.timestep) or meta.get("control_dt_s") != task.control_dt:
+    try:
+        control_ratio(task, model)
+    except ValueError as exc:
+        raise ReplayError(f"non_integer_control_ratio: {exc}") from exc
+    meta_pdt, meta_cdt = meta.get("physics_dt_s"), meta.get("control_dt_s")
+    if (
+        isinstance(meta_pdt, (bool, np.bool_))
+        or isinstance(meta_cdt, (bool, np.bool_))
+        or not isinstance(meta_pdt, (int, float, np.floating, np.integer))
+        or not isinstance(meta_cdt, (int, float, np.floating, np.integer))
+    ):
+        raise ReplayError("timestep_mismatch")
+    try:
+        meta_pdt_f, meta_cdt_f = float(meta_pdt), float(meta_cdt)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReplayError("timestep_mismatch") from exc
+    if meta_pdt_f != float(model.opt.timestep) or meta_cdt_f != float(task.control_dt):
         raise ReplayError("timestep_mismatch")
 
 
@@ -147,6 +212,9 @@ def replay_demo(
     data = mujoco.MjData(model)
     mujoco.mj_setState(model, data, states[0], STATE_SPEC)
     mujoco.mj_forward(model, data)
+    initial_time = float(data.time)
+    if not math.isfinite(initial_time):
+        raise ReplayError("simulation_time_drift", step=0)
     initial_qpos, initial_qvel = data.qpos.copy(), data.qvel.copy()
     records = [dict(task.state(model, data, robot))]
     ratio = control_ratio(task, model)
@@ -160,6 +228,19 @@ def replay_demo(
         for _ in range(ratio):
             mujoco.mj_step(model, data)
         mujoco.mj_forward(model, data)
+        expected_elapsed = (index + 1) * float(task.control_dt)
+        elapsed = float(data.time) - initial_time
+        time_error = abs(elapsed - expected_elapsed)
+        time_tol = max(
+            SIMULATION_TIME_ABS_TOL,
+            SIMULATION_TIME_REL_TOL * expected_elapsed,
+        )
+        if not (math.isfinite(data.time) and math.isfinite(time_error) and time_error <= time_tol):
+            raise ReplayError(
+                "simulation_time_drift",
+                step=index + 1,
+                error=time_error if math.isfinite(time_error) else None,
+            )
         expected = states[index + 1] if index + 1 < len(states) else demo["final_state"]
         if strict:
             max_error = max(
