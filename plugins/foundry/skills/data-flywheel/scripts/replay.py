@@ -32,6 +32,21 @@ SIMULATION_TIME_ABS_TOL = 1e-9
 RenderFn = Callable[[Any, Any, int], None]
 
 
+def compose_renders(*callbacks: RenderFn | None) -> RenderFn | None:
+    """Combine multiple replay ``render(model, data, step)`` callbacks in order."""
+    active = tuple(cb for cb in callbacks if cb is not None)
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+
+    def _combined(model: Any, data: Any, step: int) -> None:
+        for cb in active:
+            cb(model, data, step)
+
+    return _combined
+
+
 class ReplayError(ValueError):
     """A demo cannot be replayed exactly with the current task build."""
 

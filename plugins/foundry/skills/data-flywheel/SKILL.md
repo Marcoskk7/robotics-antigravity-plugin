@@ -45,7 +45,7 @@ task needs Robosuite / SimReady assets.
 | --- | --- |
 | `scripts/task.py` | `Task` and `ExpertStep` dataclasses |
 | `scripts/dataset.py` | robomimic-layout HDF5 IO (`create_file`, `write_demo`, `read_meta`, `read_demo`, `list_demos`, filter keys, `action_labels`, `copy_demos`, `state_layout`, `assert_no_task_labels`, `write_json`) |
-| `scripts/replay.py` | The single replay implementation (`replay_demo`, `replay_file`, `verify_dataset_replay`, `integration_state`), task-agnostic `generic_state_obs`/`raw_actions`, `CameraRecorder`, `camera_info` |
+| `scripts/replay.py` | The single replay implementation (`replay_demo`, `replay_file`, `verify_dataset_replay`, `integration_state`, `compose_renders`), task-agnostic `generic_state_obs`/`raw_actions`, `CameraRecorder`, `camera_info` |
 | `scripts/collect.py` | `collect_episode`, `collect_dataset` (writes one HDF5 file; `instruction` required) |
 | `scripts/degrade.py` | `noisy_actions`, `write_noise_labels` (`action_labels/<name>`), `write_subset_mask` (`mask/<key>`), `mix_failed_dataset` (separate file) |
 | `scripts/frozen_judge.py` | Verify `FROZEN.sha256` and load the user-authored judge; re-verifies before every call |
@@ -56,8 +56,9 @@ task needs Robosuite / SimReady assets.
 | `scripts/robomimic_obs_export.py` | robomimic `obs/` export with rendered cameras (pure-MuJoCo `dataset_states_to_obs.py`) |
 | `scripts/predicates.py` | Success-predicate implementations and `PREDICATES` registry (`contact` user-authored; other four agent-drafted pending user review); tests in `scripts/test_predicates.py` |
 | `scripts/physical_checks.py` | Task-agnostic physical admission checks: post-release settle (`release_settle`/`check_release_settle`), grasp hold (`hold_confirmed`/`contact_hold_confirmed`/`check_grasp_hold`/`check_contact_hold`), and handoff (`contact_released`/`check_contact_released`/`handoff_confirmed`); tests in `scripts/test_physical_checks.py` |
+| `scripts/visual_checks.py` | Optional replay-time visual validity checks using MuJoCo native segmentation (`visib_fract`) and lightweight `mj_ray` occluder classification (`VisualValidityTracker`, `evaluate_episode_visibility`, `verify_dataset_visibility`); tests in `scripts/test_visual_checks.py` |
 | `scripts/test_flywheel.py` | Toy pendulum task (`TOY_TASK`, reused by the other tests) + pipeline tests |
-| `scripts/test_replay.py`, `scripts/test_physical_checks.py`, `scripts/test_lerobot_export.py`, `scripts/test_robomimic_obs_export.py` | Replay, physical admission, LeRobot (official loader) and robomimic-structure tests |
+| `scripts/test_replay.py`, `scripts/test_physical_checks.py`, `scripts/test_visual_checks.py`, `scripts/test_lerobot_export.py`, `scripts/test_robomimic_obs_export.py` | Replay, physical/visual admission, LeRobot (official loader) and robomimic-structure tests |
 | `references/admission-checks.md` | Physical admission contracts, thresholds, field mapping, handoff recipe, failure policy |
 | `references/dataset-format.md` | `foundry.robomimic_hdf5.v1` schema, robomimic field mapping, replay contract |
 | `references/lerobot-format.md` | HDF5 ↔ LeRobot feature mapping, cameras, provenance, round trip |
@@ -158,6 +159,30 @@ geometry, or friction — that needs user approval.
 
 See [`references/admission-checks.md`](references/admission-checks.md) for
 thresholds, field mapping, and handoff wiring.
+
+## Visual validity checks (optional during replay)
+
+When exporting or validating vision datasets, run `scripts/visual_checks.py`
+during replay (`VisualValidityTracker` or `verify_dataset_visibility`) to catch
+camera obstructions (robot arm shell blocking the lens) and invisible target
+objects before training:
+
+- Uses MuJoCo native segmentation to compute per-frame modal/amodal visible
+  fraction (`visib_fract`), with an optional approximate CPU frustum + `mj_ray`
+  precheck (`ray_precheck=True`) that skips the target-only amodal pass on
+  clearly unoccluded or out-of-FOV frames (set `ray_precheck=False` when exact
+  pixel-level partial-occlusion fractions are required).
+- Classifies occluders (`eef`, `arm_body`, `env`) via `mj_ray` so expected
+  gripper/finger grasp occlusion can be exempted by `eef_exempt_phases` or
+  physical contact, and tracks `arm_frame_occupancy` from the same modal pass.
+- Segmentation images are never saved to disk or written into datasets. By
+  default (v1), only `required_visible` targets that never meet the configured
+  visibility threshold (`min_pixels` and `min_visib_fract`, default `0.10`) on
+  any frame across all cameras fail admission; stricter ratio, consecutive-
+  invisible duration, and arm-occupancy limits are opt-in.
+- On failure, inspect `result.reason` and `result.diagnostics["failures"]`
+  (target, primary occluder, worst camera, step, and phase) to decide whether
+  to adjust camera placement, fix the trajectory, or reject the seed.
 
 ## Conventions that matter
 
