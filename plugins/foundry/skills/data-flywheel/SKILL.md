@@ -39,6 +39,16 @@ task's `build()` / `initialize()` hooks supply (from any robot skill, a
 Menagerie model, or your own adapter). Compose with `asset-intake` when the
 task needs Robosuite / SimReady assets.
 
+## Grasp candidates
+
+Tasks whose expert has a grasp stage (pick, door-handle pull, dexterous grasp,
+...) default to the [`graspgenx-grasp`](../graspgenx-grasp/SKILL.md) skill for
+grasp candidate generation. Probe it with `status()` first; if the service is
+not configured or unreachable, prompt the user once how to configure it and
+fall back to the task's existing grasp strategy without blocking collection.
+Candidates come from an object-centred model: IK, collision checks, and
+gripper-frame conversion remain the task's responsibility.
+
 ## Modules
 
 | File | Role |
