@@ -18,13 +18,21 @@ import numpy as np
 
 _HERE = Path(__file__).resolve().parent
 _SKILLS = _HERE.parents[3]
-for _relative in ("airbot-play-g2/scripts", "data-flywheel/scripts", "asset-intake/scripts"):
+for _relative in (
+    "airbot-play-g2/scripts",
+    "data-flywheel/scripts",
+    "asset-intake/scripts",
+    "diversity/scripts",
+):
     _path = str(_SKILLS / _relative)
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import adatempo  # noqa: E402
+import mimicgen  # noqa: E402
 from airbot_robot import Robot, robot_spec  # noqa: E402
 from airbot_mjcf import MANIFEST as AIRBOT_MANIFEST  # noqa: E402
+from diversity import DIVERSITY_KEY  # noqa: E402
 from frozen_judge import load_frozen_judge  # noqa: E402
 from physics_gate import check as physics_gate  # noqa: E402
 from task import ExpertStep, Task  # noqa: E402
@@ -36,9 +44,16 @@ TARGET_RADIUS = 0.075
 CONTROL_DT = 0.02
 STEPS = 740
 CAN_MASS_RANGE = (0.035, 0.043)
+# Default judge geometry for the reference can (the frozen judge takes the
+# geometry through scene, so other assets pass their own values).
+JUDGE_CAN_RADIUS_M = 0.02995
+JUDGE_CAN_HEIGHT_M = 0.122
 FAILURE_TYPES = ("outside_target", "never_close", "never_release")
 INSTRUCTION = "pick up the can and place it upright on the green target"
 CAMERAS = ("scene_cam", "wrist_cam")
+# GraspGenX-schedule constants (probe-gated: fixed orientation until settle).
+GRASPGENX_LIFT_HEIGHT_M = 0.10
+GRASPGENX_PLACE_Z_OFFSET_M = 0.002
 # Fixed third-person camera: front-left-above, looking at [0.20, 0.0, 0.08].
 SCENE_CAM_POS = (0.05, -0.80, 0.65)
 SCENE_CAM_XYAXES = (0.9829, -0.1843, 0.0, 0.1057, 0.5638, 0.8191)
@@ -70,12 +85,73 @@ def plan(initial_tcp, can_xy, target_xy, can_height, table_z, open_ctrl, close_c
     ]
 
 
-def commands(schedule):
+def _phase_steps(schedule):
     for phase, (name, duration, start, end, g0, g1) in enumerate(schedule):
         count = round(duration / CONTROL_DT)
         for i in range(count):
             blend = smooth((i + 1) / count)
-            yield phase, name, start + (end - start) * blend, g0 + (g1 - g0) * blend
+            yield phase, name, start + (end - start) * blend, g0 + (g1 - g0) * blend, blend
+
+
+def commands(schedule):
+    for phase, name, target, grip, _blend in _phase_steps(schedule):
+        yield phase, name, target, grip
+
+
+def graspgenx_schedule(schedule, variant, can_xy, target_xy):
+    """Rebuild the nine-phase schedule around a GraspGenX TCP grasp pose.
+
+    Phase durations and gripper commands come from the nominal ``schedule``
+    (``plan()``); only positions change: pre-grasp is ``tcp - offset *
+    approach``, lift is vertical +0.10 m, transfer sits 0.10 m above the place
+    point, and place carries the TCP-to-can XY eccentricity with
+    ``z = tcp_z + 0.002``.
+    """
+    pose = np.asarray(variant["tcp_pose"], dtype=np.float64)
+    if pose.shape != (4, 4):
+        raise ValueError(f"graspgenx variant tcp_pose must be 4x4, got {pose.shape}")
+    approach = np.asarray(variant.get("approach", pose[:3, 2]), dtype=np.float64)
+    if approach.shape != (3,):
+        raise ValueError(f"graspgenx variant approach must be 3-vector, got {approach.shape}")
+    norm = float(np.linalg.norm(approach))
+    if not np.isfinite(norm) or norm < 1e-9:
+        raise ValueError("graspgenx variant approach must be a finite non-zero vector")
+    approach = approach / norm
+    offset = float(variant.get("pregrasp_offset_m", 0.10))
+    tcp = pose[:3, 3].copy()
+    pregrasp = tcp - offset * approach
+    can = np.asarray(can_xy, dtype=np.float64)
+    target = np.asarray(target_xy, dtype=np.float64)
+    place = np.array(
+        [
+            target[0] + (tcp[0] - can[0]),
+            target[1] + (tcp[1] - can[1]),
+            tcp[2] + GRASPGENX_PLACE_Z_OFFSET_M,
+        ]
+    )
+    lift = tcp + np.array([0.0, 0.0, GRASPGENX_LIFT_HEIGHT_M])
+    transfer = place + np.array([0.0, 0.0, GRASPGENX_LIFT_HEIGHT_M])
+    endpoints = {
+        "approach": (np.array(schedule[0][2], dtype=np.float64), pregrasp),
+        "descend": (pregrasp, tcp),
+        "close": (tcp, tcp),
+        "lift": (tcp, lift),
+        "transfer": (lift, transfer),
+        "lower": (transfer, place),
+        "release": (place, place),
+        "retreat": (place, transfer),
+        "settle": (transfer, transfer),
+    }
+    if tuple(item[0] for item in schedule) != tuple(endpoints):
+        raise ValueError(
+            f"graspgenx_schedule expects nominal phases {tuple(endpoints)}, "
+            f"got {tuple(item[0] for item in schedule)}"
+        )
+    rebuilt = []
+    for name, duration, _start, _end, g0, g1 in schedule:
+        start, end = endpoints[name]
+        rebuilt.append((name, duration, start, end, g0, g1))
+    return rebuilt
 
 
 def transform(schedule, failure_type):
@@ -196,19 +272,39 @@ def asset_revisions(properties_revision: str) -> dict[str, str]:
     return {"airbot_play_g2": airbot_revision(), "simready_can": properties_revision}
 
 
+def _validate_judge_dimensions(
+    judge_radius_m: float | None, judge_height_m: float | None
+) -> None:
+    for name, value in (("judge_radius_m", judge_radius_m), ("judge_height_m", judge_height_m)):
+        if value is None:
+            continue
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+            raise ValueError(f"{name} must be a positive number, got {value!r}")
+        if not np.isfinite(float(value)) or float(value) <= 0.0:
+            raise ValueError(f"{name} must be a positive number, got {value!r}")
+
+
 def make_task(
     asset_dir: Path,
     judge_dir: Path | None = None,
     *,
     name: str = "airbot-can",
+    mass_range: tuple[float, float] | None = CAN_MASS_RANGE,
+    instruction: str = INSTRUCTION,
+    judge_radius_m: float | None = None,
+    judge_height_m: float | None = None,
 ) -> Task:
-    """Build the AIRBOT can task hooks.
+    """Build the AIRBOT pick-and-place task hooks.
 
-    ``asset_dir`` is the SimReady can MJCF folder produced by asset-intake
-    (``model.xml``/``can.xml`` and ``properties.json``).
+    ``asset_dir`` is a SimReady asset MJCF folder produced by asset-intake
+    (``model.xml``/``can.xml`` and ``properties.json``).  Defaults reproduce
+    the reference can task; generic assets pass ``mass_range=None``, their own
+    ``instruction`` and the judge geometry (``judge_radius_m``,
+    ``judge_height_m``).
     """
     asset_dir = Path(asset_dir)
     judge_dir = Path(judge_dir) if judge_dir is not None else _HERE / "judge"
+    _validate_judge_dimensions(judge_radius_m, judge_height_m)
 
     def build():
         spec = robot_spec()
@@ -219,7 +315,7 @@ def make_task(
         gate_data = mujoco.MjData(gate_model)
         gate_robot.initialize(gate_data)
         properties = json.loads((asset_dir / "properties.json").read_text())
-        gate = physics_gate(properties, gate_robot.opening(gate_data), mass_range=CAN_MASS_RANGE)
+        gate = physics_gate(properties, gate_robot.opening(gate_data), mass_range=mass_range)
         if not gate["admitted"]:
             raise ValueError(f"asset failed the physics gate: {gate}")
         spec.worldbody.add_geom(
@@ -290,11 +386,58 @@ def make_task(
             robot.open_ctrl,
             robot.close_ctrl,
         )
+        grasp_rotation = None
         if transform_fn is not None:
             schedule = transform_fn(schedule)
+        else:
+            diversity = scene.get(DIVERSITY_KEY)
+            if diversity:
+                grasp_variant = diversity.get("graspgenx")
+                if grasp_variant is not None:
+                    schedule = graspgenx_schedule(
+                        schedule,
+                        grasp_variant,
+                        scene["can_xy_m"],
+                        scene["target_xy_m"],
+                    )
+                    pose = np.asarray(grasp_variant["tcp_pose"], dtype=np.float64)
+                    if pose.shape != (4, 4):
+                        raise ValueError(
+                            f"graspgenx variant tcp_pose must be 4x4, got {pose.shape}"
+                        )
+                    grasp_rotation = pose[:3, :3].copy()
+                if diversity.get("mimicgen") is not None:
+                    schedule = mimicgen.transform(
+                        schedule, diversity["mimicgen"], control_dt=CONTROL_DT
+                    )
+                if diversity.get("adatempo") is not None:
+                    schedule = adatempo.retime(
+                        schedule, diversity["adatempo"], control_dt=CONTROL_DT
+                    )
         previous_q = data.qpos.copy()
-        for _, step_name, target, grip in commands(schedule):
-            q, residual = robot.ik(target, robot.rotation, previous_q)
+        if grasp_rotation is None:
+            for _, step_name, target, grip in commands(schedule):
+                q, residual = robot.ik(target, robot.rotation, previous_q)
+                previous_q[robot.q] = q
+                ctrl = np.zeros(model.nu)
+                ctrl[robot.arm_ctrl] = q
+                ctrl[robot.grip_ctrl] = grip
+                yield ExpertStep(
+                    name=step_name,
+                    ctrl=ctrl,
+                    extra={"tcp_target_m": target, "ik_residual": residual},
+                )
+            return
+        # Only the graspgenx path needs the client-backed rotation helper; a
+        # baseline import stays free of the graspgenx-grasp client deps.
+        from graspgenx import slerp_rotation
+
+        for _, step_name, target, grip, blend in _phase_steps(schedule):
+            if step_name == "approach":
+                rotation = slerp_rotation(robot.rotation, grasp_rotation, blend)
+            else:
+                rotation = grasp_rotation
+            q, residual = robot.ik(target, rotation, previous_q)
             previous_q[robot.q] = q
             ctrl = np.zeros(model.nu)
             ctrl[robot.arm_ctrl] = q
@@ -326,7 +469,7 @@ def make_task(
     revision = json.loads((asset_dir / "properties.json").read_text())["revision"]
     return Task(
         name=name,
-        instruction=INSTRUCTION,
+        instruction=instruction,
         control_dt=CONTROL_DT,
         build=build,
         initialize=initialize,
@@ -341,9 +484,17 @@ def make_task(
     )
 
 
-def make_scorer(judge_dir: Path | None = None):
+def make_scorer(
+    judge_dir: Path | None = None,
+    *,
+    judge_radius_m: float | None = None,
+    judge_height_m: float | None = None,
+):
     """Return ``(score, frozen_hashes)`` loading the user-authored frozen judge."""
     judge_dir = Path(judge_dir) if judge_dir is not None else _HERE / "judge"
+    _validate_judge_dimensions(judge_radius_m, judge_height_m)
+    can_radius_m = JUDGE_CAN_RADIUS_M if judge_radius_m is None else float(judge_radius_m)
+    can_height_m = JUDGE_CAN_HEIGHT_M if judge_height_m is None else float(judge_height_m)
     judge_fn, hashes = load_frozen_judge(judge_dir)
 
     def judge_scene(names, scene):
@@ -353,8 +504,8 @@ def make_scorer(judge_dir: Path | None = None):
             raise ValueError("model geom ownership does not match this scene")
         return dict(
             scene,
-            can_radius_m=0.02995,
-            can_height_m=0.122,
+            can_radius_m=can_radius_m,
+            can_height_m=can_height_m,
             robot_geom_ids=set(range(len(names))) - cans - static,
             can_geom_ids=cans,
         )
