@@ -32,14 +32,11 @@ GRASPX_DEFAULT_CONFIG = {
     "gripper_name": "airbot_g2",
     "num_grasps": 1000,
     "min_confidence": 0.7,
-    "min_pitch_deg": 80.0,
     "pregrasp_offset_m": 0.10,
-    "max_radial_m": 0.03,
-    "max_abs_zrel_m": 0.065,
-    "min_toward": 0.3,
     "min_clearance_m": 0.0,
     "ik_residual_max": 1e-3,
     "point_count": 3000,
+    "min_seated": 0,
 }
 
 

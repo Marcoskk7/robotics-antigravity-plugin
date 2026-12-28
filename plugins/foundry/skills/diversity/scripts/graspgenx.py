@@ -24,7 +24,6 @@ from __future__ import annotations
 import math
 import sys
 from pathlib import Path
-from typing import Mapping
 
 import numpy as np
 
@@ -302,80 +301,6 @@ def pregrasp_pose(tcp_pose: np.ndarray, offset_m: float = 0.10) -> np.ndarray:
         raise ValueError(f"tcp_pose must be 4x4, got {pose.shape}")
     pose[:3, 3] -= pose[:3, 2] * float(offset_m)
     return pose
-
-
-def pose_features(
-    tcp_poses: np.ndarray, can_pos: np.ndarray, can_yaw_rad: float = 0.0
-) -> dict[str, np.ndarray]:
-    """Geometric features of TCP poses relative to an upright can at ``can_pos``.
-
-    The can frame is the world frame rotated by ``can_yaw_rad`` about +Z (the
-    can mesh origin is its geometric centre).  Returns 1-D arrays keyed by
-    ``pitch_deg`` (90 = top-down, 0 = side, negative = from below),
-    ``azimuth_approach_deg``, ``toward`` (dot of approach with the direction
-    to the can centre), ``radial_m``, ``zrel_m``, ``closing_x_z`` and
-    ``approach_z``.
-    """
-    poses = np.asarray(tcp_poses, dtype=np.float64)
-    if poses.shape == (4, 4):
-        poses = poses[None]
-    if poses.ndim != 3 or poses.shape[1:] != (4, 4):
-        raise ValueError(f"tcp_poses must be (K, 4, 4) or (4, 4), got {poses.shape}")
-    centre = np.asarray(can_pos, dtype=np.float64)
-    if centre.shape != (3,):
-        raise ValueError(f"can_pos must be (3,), got {centre.shape}")
-    r_can = rotation_z(can_yaw_rad)
-    approach = poses[:, :3, 2]
-    closing_x = poses[:, :3, 0]
-    approach_local = approach @ r_can
-    tcp_local = (poses[:, :3, 3] - centre) @ r_can
-    pitch_deg = np.degrees(np.arcsin(np.clip(-approach_local[:, 2], -1.0, 1.0)))
-    azimuth_deg = np.degrees(np.arctan2(approach[:, 1], approach[:, 0]))
-    norm_tcp = np.linalg.norm(tcp_local, axis=1)
-    direction_to_can = -tcp_local / np.maximum(norm_tcp, 1e-9)[:, None]
-    toward = np.sum(approach_local * direction_to_can, axis=1)
-    return {
-        "pitch_deg": pitch_deg,
-        "azimuth_approach_deg": azimuth_deg,
-        "toward": toward,
-        "radial_m": np.linalg.norm(tcp_local[:, :2], axis=1),
-        "zrel_m": tcp_local[:, 2],
-        "closing_x_z": closing_x[:, 2],
-        "approach_z": approach[:, 2],
-    }
-
-
-def pose_filter_mask(
-    features: Mapping[str, np.ndarray],
-    *,
-    min_pitch_deg: float = 80.0,
-    min_toward: float = 0.3,
-    max_radial_m: float = 0.03,
-    max_abs_zrel_m: float = 0.065,
-    max_abs_closing_x_z: float = 0.5,
-) -> np.ndarray:
-    """Boolean mask over :func:`pose_features` output.
-
-    Keeps ``pitch_deg >= min_pitch_deg``, ``toward > min_toward``,
-    ``radial_m <= max_radial_m``, ``abs(zrel_m) <= max_abs_zrel_m`` and
-    ``abs(closing_x_z) <= max_abs_closing_x_z``.
-    """
-    keys = ("pitch_deg", "toward", "radial_m", "zrel_m", "closing_x_z")
-    missing = [key for key in keys if key not in features]
-    if missing:
-        raise ValueError(f"pose features missing keys: {missing}")
-    arrays = {key: np.asarray(features[key], dtype=np.float64) for key in keys}
-    shape = arrays["pitch_deg"].shape
-    for key, value in arrays.items():
-        if value.shape != shape:
-            raise ValueError(f"pose feature {key!r} shape {value.shape} != {shape}")
-    return (
-        (arrays["pitch_deg"] >= float(min_pitch_deg))
-        & (arrays["toward"] > float(min_toward))
-        & (arrays["radial_m"] <= float(max_radial_m))
-        & (np.abs(arrays["zrel_m"]) <= float(max_abs_zrel_m))
-        & (np.abs(arrays["closing_x_z"]) <= float(max_abs_closing_x_z))
-    )
 
 
 def sample_surface_points(

@@ -30,8 +30,9 @@ plus pure schedule transforms:
 | `scripts/diversity.py` | `DIVERSITY_KEY`, `sample_variant`, `wrap_task` (scene injection, deterministic per `(seed, attempt)`; `graspgenx` via `external_samplers`) |
 | `scripts/adatempo.py` | `sample`, `retime` (relative phase tempo + optional dwell; fixed total steps), `relative_tempo`, `consensus` |
 | `scripts/mimicgen.py` | `sample`, `transform` (segmented recombination, path-pattern offsets, transfer detour, waypoint noise; fixed durations) |
-| `scripts/graspgenx.py` | TCP grasp-pose candidates over `graspgenx-grasp` plus pose features, filters, pregrasp/SLERP and mesh sampling helpers; see `references/graspgenx.md` |
-| `scripts/test_diversity.py`, `test_adatempo.py`, `test_mimicgen.py`, `test_graspgenx.py` | Pure-function, fake-server and task-hook tests |
+| `scripts/graspgenx.py` | TCP grasp-pose candidates over `graspgenx-grasp` plus pregrasp/SLERP and mesh sampling helpers; see `references/graspgenx.md` |
+| `scripts/grasp_seating.py` | `seat_and_filter_grasps`: depth-seat grasp poses along the approach axis (orientation unchanged) and reject shallow/one-sided/colliding closures; MuJoCo + NumPy, independent-finger parallel jaws only |
+| `scripts/test_diversity.py`, `test_adatempo.py`, `test_mimicgen.py`, `test_graspgenx.py`, `test_grasp_seating.py` | Pure-function, fake-server, MuJoCo and task-hook tests |
 
 ## Injecting variants
 
@@ -155,8 +156,7 @@ end-effector pose diversity:
   dedupe and deterministic farthest-point `top_k` selection (empty on error).
 - `infer_tcp_grasp_poses(...)`: all server candidates converted to TCP poses,
   sorted by confidence; raises `GraspGenXError` instead of degrading.
-- Geometry helpers: `pose_features(...)`, `pose_filter_mask(...)`,
-  `pregrasp_pose(...)`, `slerp_rotation(...)`, quaternion conversion helpers,
+- Geometry helpers: `pregrasp_pose(...)`, `slerp_rotation(...)`, quaternion conversion helpers,
   and `sample_surface_points(...)` for area-weighted mesh point clouds.
 
 Service caveats (probed against the deployed server):
@@ -170,9 +170,18 @@ Service caveats (probed against the deployed server):
   filter on the client side.
 - The input point cloud and returned grasp poses share one frame; transform
   the cloud into the scene/world frame (or keep everything local) before use.
-- Confidence is not executability. Filter by pose geometry, validate IK,
-  collision clearances and the place path, and stop validating once enough
-  candidates passed (early stopping keeps sampling to a few seconds per seed).
+- Confidence is not executability. Depth-seat each candidate with
+  `scripts/grasp_seating.py` (orientation unchanged, advanced along the
+  approach axis, then a bilateral closing probe rejects shallow, one-sided or
+  colliding grasps) instead of per-object pitch/radial/height thresholds;
+  then validate IK, collision clearances and the place path, and stop
+  validating once enough candidates passed (early stopping keeps sampling to
+  a few seconds per seed). Top-up with unseated poses is off unless the
+  caller sets a minimum pool size.
+- After the final expert/config is fixed, always run one unedited full-batch
+  `collect_dataset` + `verify_dataset_replay` (and the physical admission
+  checks) over every assigned seed before reporting or exporting; per-seed
+  debugging runs do not count.
 
 See [`references/graspgenx.md`](references/graspgenx.md) for the API, variant
 fields and the `airbot_can/graspgenx_task.py` integration example.
@@ -196,9 +205,12 @@ fields and the `airbot_can/graspgenx_task.py` integration example.
 
 ```bash
 python -m pytest -q \
-  scripts/test_diversity.py scripts/test_adatempo.py scripts/test_mimicgen.py scripts/test_graspgenx.py
+  scripts/test_diversity.py scripts/test_adatempo.py scripts/test_mimicgen.py \
+  scripts/test_graspgenx.py scripts/test_grasp_seating.py
 ```
 
 Requirements: Python standard library and `numpy`; task-hook tests also use
 `data-flywheel`'s `Task` dataclass. `test_graspgenx.py` uses an in-process fake
 ZMQ server (`pyzmq`, `msgpack`, `msgpack-numpy`); no real service is needed.
+`test_grasp_seating.py` needs `mujoco` (offline synthetic grippers, plus an
+optional AIRBOT G2 check).

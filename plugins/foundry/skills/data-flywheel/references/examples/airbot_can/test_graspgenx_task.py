@@ -105,20 +105,17 @@ def test_default_config_matches_spec():
         "gripper_name": "airbot_g2",
         "num_grasps": 1000,
         "min_confidence": 0.7,
-        "min_pitch_deg": 80.0,
         "pregrasp_offset_m": 0.10,
-        "max_radial_m": 0.03,
-        "max_abs_zrel_m": 0.065,
-        "min_toward": 0.3,
         "min_clearance_m": 0.0,
         "ik_residual_max": 1e-3,
         "point_count": 3000,
+        "min_seated": 0,
     }
 
 
 def test_normalise_config_merges_and_validates():
-    merged = graspgenx_task._normalise_config({"min_pitch_deg": 85, "num_grasps": 500})
-    assert merged["min_pitch_deg"] == 85.0
+    merged = graspgenx_task._normalise_config({"min_seated": 16, "num_grasps": 500})
+    assert merged["min_seated"] == 16
     assert merged["num_grasps"] == 500 and isinstance(merged["num_grasps"], int)
     assert merged["gripper_name"] == "airbot_g2"
     assert graspgenx_task._normalise_config(None) == graspgenx_task.DEFAULT_CONFIG
@@ -133,6 +130,9 @@ def test_normalise_config_merges_and_validates():
         {"pregrasp_offset_m": -0.1},
         {"ik_residual_max": 0.0},
         {"gripper_name": ""},
+        {"min_seated": -1},
+        {"min_seated": 1.5},
+        {"min_pitch_deg": 80.0},  # removed: seating replaces pose thresholds
     ):
         with pytest.raises(ValueError):
             graspgenx_task._normalise_config(bad)
@@ -217,18 +217,28 @@ def test_sampler_returns_json_variant_with_expected_fields(can_fixture, monkeypa
     )
 
     assert variant["kind"] == "graspgenx"
-    assert np.allclose(variant["tcp_pose"], pose)
+    # Seating keeps R bit-exact and only advances along the approach axis.
+    seated = np.asarray(variant["tcp_pose"])
+    assert np.array_equal(seated[:3, :3], pose[:3, :3])
+    assert np.allclose(variant["raw_tcp_pose"], pose)
+    advance = pose[:3, 3] - seated[:3, 3]  # approach = world -Z
+    assert np.allclose(advance[:2], 0.0, atol=1e-12)
+    assert advance[2] == pytest.approx(variant["seating"]["delta_m"])
+    assert variant["seating"]["mode"] == "seated"
+    assert 0.0 < variant["seating"]["delta_m"] <= 0.030 + 1e-9
+    assert variant["seating"]["pad_z_m"] <= 0.005
     assert np.allclose(variant["approach"], [0.0, 0.0, -1.0])
     assert variant["confidence"] == pytest.approx(0.9)
     assert variant["pitch_deg"] == pytest.approx(90.0)
     assert variant["pregrasp_offset_m"] == pytest.approx(0.10)
     assert variant["n_candidates"] == 3
     assert variant["n_above_confidence"] == 2
-    assert variant["n_pose_filtered"] == 1
-    assert variant["n_checked"] == 1
+    assert variant["n_seated"] == 1
+    assert variant["n_topup"] == 0
     assert variant["n_validated"] == 1
     assert variant["candidate_index"] == 1
     assert variant["candidate_rank"] == 0
+    assert "n_pose_filtered" not in variant
     validation = variant["validation"]
     assert validation["ik_max_residual"] <= 1e-3
     assert validation["place_ik_max_residual"] <= 1e-3
@@ -276,7 +286,7 @@ def test_sampler_early_stops_after_enough_validated(can_fixture, monkeypatch):
         2,
         {},
     )
-    assert variant["n_pose_filtered"] == count
+    assert variant["n_above_confidence"] == count
     assert variant["n_checked"] == graspgenx_task.TARGET_VALIDATED
     assert variant["n_validated"] == graspgenx_task.TARGET_VALIDATED
     assert variant["pool_size"] == graspgenx_task.TARGET_VALIDATED
@@ -302,7 +312,7 @@ def test_sampler_raises_when_service_unavailable(can_fixture, monkeypatch):
         )
 
 
-def test_sampler_raises_on_empty_low_confidence_or_pose_filtered(can_fixture, monkeypatch):
+def test_sampler_raises_on_empty_low_confidence_or_unseatable(can_fixture, monkeypatch):
     pose = _baseline_tcp_pose(can_fixture)
     side = _side_pose()
     monkeypatch.setattr(graspgenx, "status", _reachable_status)
@@ -327,9 +337,10 @@ def test_sampler_raises_on_empty_low_confidence_or_pose_filtered(can_fixture, mo
 
     with pytest.raises(RuntimeError, match="no grasp candidates"):
         run(np.empty((0, 4, 4)), np.empty((0,)))
-    with pytest.raises(RuntimeError, match="confidence/pose filters"):
+    with pytest.raises(RuntimeError, match="confidence filter"):
         run(np.stack([pose]), np.array([0.5]))
-    with pytest.raises(RuntimeError, match="confidence/pose filters"):
+    # Unreachable side pose: rejected by seating (no pose threshold involved).
+    with pytest.raises(RuntimeError, match="seating/IK/clearance"):
         run(np.stack([side]), np.array([0.95]))
 
 
@@ -347,7 +358,7 @@ def test_sampler_raises_when_nothing_passes_validation(can_fixture, monkeypatch)
         lambda *args, **kwargs: (None, "ik_grasp"),
     )
     sampler = graspgenx_task.make_sampler(can_fixture.asset_dir)
-    with pytest.raises(RuntimeError, match="IK/clearance validation"):
+    with pytest.raises(RuntimeError, match="seating/IK/clearance validation"):
         sampler(
             can_fixture.model,
             can_fixture.data,
@@ -661,3 +672,80 @@ def test_collect_graspgenx_episode_passes_replay_and_judge(can_fixture, monkeypa
     scorer, _hashes = can_fixture.module.make_scorer()
     verdict = scorer(arrays, meta["geometry_names"], entry["scene"])
     assert verdict["success"], verdict
+
+
+def _seat_stub(mode_by_index):
+    """Fake ``_seat_one``: ``mode_by_index[i]`` is "ok", "seat" or "base"."""
+
+    def fake(model, data, robot, pose, confidence):
+        key = int(round(float(confidence) * 1000)) % 1000
+        mode = mode_by_index[key]
+        if mode == "ok":
+            seating = {"mode": "seated", "delta_m": 0.01, "pad_z_m": -0.01}
+            return (np.asarray(pose, dtype=np.float64), seating), ""
+        if mode == "seat":
+            return None, "seat:shallow_pad_z"
+        return None, "base:ik"
+
+    return fake
+
+
+def _run_sampler(can_fixture, monkeypatch, modes, config):
+    pose = _baseline_tcp_pose(can_fixture)
+    count = len(modes)
+    poses = np.stack([pose] * count)
+    # Encode the candidate index in the confidence so the stub can look it up.
+    confidences = 0.9 + np.arange(count) / 1000.0
+    monkeypatch.setattr(graspgenx, "status", _reachable_status)
+    monkeypatch.setattr(
+        graspgenx,
+        "infer_tcp_grasp_poses",
+        lambda *args, **kwargs: (poses.copy(), confidences.copy()),
+    )
+    keyed = {int(round(c * 1000)) % 1000: m for c, m in zip(confidences, modes)}
+    monkeypatch.setattr(graspgenx_task, "_seat_one", _seat_stub(keyed))
+    sampler = graspgenx_task.make_sampler(can_fixture.asset_dir)
+    return sampler(
+        can_fixture.model,
+        can_fixture.data,
+        can_fixture.robot,
+        can_fixture.properties,
+        can_fixture.scene,
+        3,
+        0,
+        config,
+    )
+
+
+def test_sampler_default_never_tops_up(can_fixture, monkeypatch):
+    modes = ["ok", "seat", "seat", "seat", "base"]
+    variant = _run_sampler(can_fixture, monkeypatch, modes, {})
+    assert variant["min_seated"] == 0
+    assert variant["n_seated"] == 1
+    assert variant["n_topup"] == 0
+    assert variant["pool_size"] == 1
+    assert variant["seating"]["mode"] == "seated"
+    assert variant["rejections"] == {"base:ik": 1, "seat:shallow_pad_z": 3}
+
+
+def test_sampler_tops_up_only_when_min_seated_set(can_fixture, monkeypatch):
+    modes = ["ok", "seat", "seat", "seat", "base"]
+    variant = _run_sampler(can_fixture, monkeypatch, modes, {"min_seated": 3})
+    assert variant["min_seated"] == 3
+    assert variant["n_seated"] == 1
+    assert variant["n_topup"] == 2  # only open-feasible ("seat:") rejects, never "base:"
+    assert variant["pool_size"] == 3
+    assert variant["seating"]["mode"] in ("seated", "topup_unseated")
+
+
+def test_sampler_min_seated_raises_pool_target(can_fixture, monkeypatch):
+    count = graspgenx_task.TARGET_VALIDATED + 6
+    variant = _run_sampler(can_fixture, monkeypatch, ["ok"] * count, {"min_seated": 16})
+    assert variant["n_seated"] == 16
+    assert variant["n_topup"] == 0
+    assert variant["n_checked"] == 16
+
+
+def test_sampler_with_no_seated_and_no_topup_raises(can_fixture, monkeypatch):
+    with pytest.raises(RuntimeError, match="seat:shallow_pad_z"):
+        _run_sampler(can_fixture, monkeypatch, ["seat", "seat", "base"], {})

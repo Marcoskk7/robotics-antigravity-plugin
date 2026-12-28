@@ -373,49 +373,6 @@ def test_pregrasp_pose_retreats_along_negative_approach() -> None:
         dgx.pregrasp_pose(np.eye(3))
 
 
-def test_pose_features_and_filter_mask_geometry() -> None:
-    can_pos = np.array([0.3, 0.1, 0.06])
-    top_rotation = np.diag([-1.0, 1.0, -1.0])  # approach = world -Z
-    top = _pose((0.3, 0.1, 0.08), top_rotation)
-    side_rotation = np.array(
-        [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
-    )  # approach = world +X, closing +Y
-    side = _pose((0.35, 0.1, 0.06), side_rotation)
-    features = dgx.pose_features(np.stack([top, side]), can_pos, can_yaw_rad=np.pi / 2)
-
-    assert features["pitch_deg"][0] == pytest.approx(90.0)
-    assert features["pitch_deg"][1] == pytest.approx(0.0)
-    assert features["toward"][0] == pytest.approx(1.0)
-    assert features["toward"][1] == pytest.approx(-1.0)
-    assert features["radial_m"][0] == pytest.approx(0.0, abs=1e-12)
-    assert features["radial_m"][1] == pytest.approx(0.05)
-    assert features["zrel_m"][0] == pytest.approx(0.02)
-    assert features["closing_x_z"][0] == pytest.approx(0.0)
-    assert features["closing_x_z"][1] == pytest.approx(0.0)
-
-    mask = dgx.pose_filter_mask(
-        features,
-        min_pitch_deg=80.0,
-        min_toward=0.3,
-        max_radial_m=0.03,
-        max_abs_zrel_m=0.065,
-    )
-    assert mask.tolist() == [True, False]
-
-    synthetic = {
-        "pitch_deg": np.array([90.0, 79.9, 90.0, 90.0, 90.0, 90.0]),
-        "toward": np.array([0.5, 0.5, 0.3, 0.5, 0.5, 0.5]),
-        "radial_m": np.array([0.01, 0.01, 0.01, 0.031, 0.01, 0.01]),
-        "zrel_m": np.array([0.0, 0.0, 0.0, 0.0, -0.066, 0.0]),
-        "closing_x_z": np.array([0.2, 0.2, 0.2, 0.2, 0.2, 0.51]),
-    }
-    assert dgx.pose_filter_mask(synthetic).tolist() == [
-        True, False, False, False, False, False
-    ]
-    with pytest.raises(ValueError):
-        dgx.pose_filter_mask({"pitch_deg": np.zeros(1)})
-
-
 def test_rotation_quaternion_roundtrip_and_slerp() -> None:
     r_a = _rotation_x(0.3)
     r_b = _rotation_z(1.1) @ _rotation_x(-0.4)

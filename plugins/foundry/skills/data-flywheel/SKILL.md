@@ -197,11 +197,11 @@ objects before training:
 ## Demonstration diversity (optional)
 
 When collecting diverse manipulation demonstrations, compose with the
-[`demo-diversity`](../demo-diversity/SKILL.md) skill: multi-dimensional
-trajectory diversity guidance, unbiased 1D approach-axis grasp depth seating
-(`scripts/grasp_seating.py`, `cap=256`, bit-exact `R`), and single-seed
-debugging followed by a mandatory unedited full-batch `collect_dataset` +
-`verify_dataset_replay`.
+[`diversity`](../diversity/SKILL.md) skill: seeded tempo, path and grasp-pose
+samplers, approach-axis grasp depth seating (`scripts/grasp_seating.py`,
+orientation unchanged, bilateral closing probe), and a mandatory unedited
+full-batch `collect_dataset` + `verify_dataset_replay` after the final expert
+is fixed.
 
 ## Conventions that matter
 

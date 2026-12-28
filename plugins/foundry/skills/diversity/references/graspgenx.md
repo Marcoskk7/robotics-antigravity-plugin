@@ -119,14 +119,6 @@ it does not swallow errors: unconfigured/unreachable/error replies raise
 
 ### Geometry helpers
 
-- `pose_features(tcp_poses, can_pos, can_yaw_rad=0.0) -> dict[str, np.ndarray]`:
-  per-pose `pitch_deg` (90 = top-down, 0 = side, negative = from below),
-  `azimuth_approach_deg`, `toward` (approach dot direction to can centre),
-  `radial_m`, `zrel_m`, `closing_x_z`, `approach_z`, expressed relative to an
-  upright can centred at `can_pos` rotated by `can_yaw_rad`.
-- `pose_filter_mask(features, *, min_pitch_deg=80, min_toward=0.3,
-  max_radial_m=0.03, max_abs_zrel_m=0.065, max_abs_closing_x_z=0.5) -> mask`:
-  combines the pose thresholds used by the can sampler.
 - `pregrasp_pose(tcp_pose, offset_m=0.10) -> (4, 4)`: shifts the TCP pose along
   its local `-Z` (approach axis) — the pre-grasp used for IK validation.
 - `slerp_rotation(r_a, r_b, t)`, `rotation_to_quaternion(r)`,
@@ -149,10 +141,32 @@ it does not swallow errors: unconfigured/unreachable/error replies raise
 - **Input frame == output frame.** Transform the mesh point cloud with the
   object pose into the scene frame (or keep both local).
 - **Early stopping.** Full validation of 1000 candidates takes ~25 s; stop once
-  a small pool (8–16) of executable candidates has been validated. With
-  `min_pitch_deg=80` and the pose filters above, the airbot_can probe finds
-  ~16–28 fully executable top-down candidates per seed and validation early
-  stops after ~40–80 candidates (< 1 s).
+  a small pool (8–16) of executable candidates has been validated. Depth
+  seating (below) costs ~1 ms per candidate on airbot_can.
+
+## Depth seating (`grasp_seating.py`)
+
+Raw network grasps often stop shallow, with the object between the
+fingertips; closing then squeezes the object out or lets it slip during
+transport. `scripts/grasp_seating.py` (from PR #21, pure MuJoCo + NumPy)
+fixes that physically instead of with per-object pose thresholds:
+
+- Keeps the orientation `R` bit-exact and advances the TCP along its approach
+  axis `+R[:, 2]` toward the object COM (`TARGET_Z = -4 mm` in the TCP frame,
+  at most 30 mm, 4 mm warm-started IK steps), keeping 2 mm clearance to the
+  non-target environment and 5 mm palm-to-object clearance.
+- Closes both fingers in 1 mm steps and rejects closure collisions, one-sided
+  contact and shallow fingertip contact (mean finger contact depth
+  `pad_z > +5 mm`).
+- Only for independent-finger parallel jaws (AIRBOT G2); coupled linkages such
+  as the xArm four-bar raise `NotImplementedError`.
+
+`seat_and_filter_grasps(model, data, arm, target_body, poses, scores, ...)`
+returns `SeatedGrasps` (`poses`, `original_indices`, `seat_deltas_m`,
+`pad_z_m`, `mode`, `rejected_counts`). Its own top-up
+(`min_survivors_before_topup`, default 16 with no recorded rationale) refills
+with unseated poses that skipped the closing probe; the airbot_can sampler
+always passes `0` and makes top-up an explicit opt-in (`min_seated`).
 
 ## Candidates are not executability
 
@@ -198,25 +212,33 @@ data, scene = task.initialize(model, robot, properties, seed)
 ```
 
 - `DEFAULT_CONFIG`: `gripper_name="airbot_g2"`, `num_grasps=1000`,
-  `min_confidence=0.7`, `min_pitch_deg=80.0`, `pregrasp_offset_m=0.10`,
-  `max_radial_m=0.03`, `max_abs_zrel_m=0.065`, `min_toward=0.3`,
-  `min_clearance_m=0.0`, `ik_residual_max=1e-3`, `point_count=3000` (unknown
-  keys raise `ValueError`). The closing-axis constraint `|closing_x_z| <= 0.5`
-  is a fixed sampler constant.
-- Funnel: confidence -> pose features -> grasp IK path (home -> pregrasp with
-  10 SLERP waypoints -> 5 descend waypoints) -> gripper/robot clearance at
-  pregrasp and grasp -> place path IK (vertical lift 0.10 m -> transfer ->
-  lower with 10 waypoints per segment) -> place clearance. It raises
-  `RuntimeError` when the service is unreachable, returns no candidates, or
-  no candidate survives validation; it never returns a silent empty variant.
-- Early stops at `TARGET_VALIDATED = 12` accepted candidates, then picks one
-  with `np.random.default_rng([seed, attempt, TAG])`.
-- Variant fields (JSON-serializable): `kind: "graspgenx"`, `tcp_pose` (4x4
-  world frame), `approach` (unit 3-vector), `confidence`, `pitch_deg`,
-  `pregrasp_offset_m`, `tcp_position_m`, `pregrasp_position_m`,
-  `candidate_index`, `candidate_rank`, `n_candidates`, `n_above_confidence`,
-  `n_pose_filtered`, `n_checked`, `n_validated`, `pool_size`, `rejections`,
-  `features`, `validation`, `can_pose`, `point_cloud`.
+  `min_confidence=0.7`, `pregrasp_offset_m=0.10`, `min_clearance_m=0.0`,
+  `ik_residual_max=1e-3`, `point_count=3000`, `min_seated=0` (unknown keys,
+  including the removed `min_pitch_deg` / `min_toward` / `max_radial_m` /
+  `max_abs_zrel_m`, raise `ValueError`).
+- Funnel: confidence -> seeded random order -> per candidate: depth seating +
+  closing probe (`grasp_seating`) -> grasp IK path on the seated pose (home ->
+  pregrasp with 10 SLERP waypoints -> 5 descend waypoints) -> gripper/robot
+  clearance at pregrasp and grasp -> place path IK (vertical lift 0.10 m ->
+  transfer -> lower with 10 waypoints per segment) -> place clearance. There
+  are no pitch/radial/height thresholds. It raises `RuntimeError` when the
+  service is unreachable, returns no candidates, or no candidate survives
+  validation; it never returns a silent empty variant.
+- Early stops at `max(TARGET_VALIDATED = 12, min_seated)` accepted candidates
+  (the first ones in the random order, so grasp paths stay varied), then picks
+  one with `np.random.default_rng([seed, attempt, TAG])`.
+- Top-up is off by default. With `min_seated = N > 0`, if fewer than `N`
+  seated candidates pass, open-feasible poses that failed seating are used
+  unseated (still through IK/clearance) to reach `N`; they are recorded as
+  `seating.mode == "topup_unseated"` and counted in `n_topup`.
+- Variant fields (JSON-serializable): `kind: "graspgenx"`, `tcp_pose` (seated
+  4x4 world pose), `raw_tcp_pose` (network pose), `approach` (unit 3-vector),
+  `confidence`, `pitch_deg` (audit only), `pregrasp_offset_m`,
+  `tcp_position_m`, `pregrasp_position_m`, `candidate_index`,
+  `candidate_rank`, `n_candidates`, `n_above_confidence`, `n_checked`,
+  `n_validated`, `n_seated`, `n_topup`, `min_seated`, `pool_size`,
+  `rejections`, `seating` (`mode`, `delta_m`, `pad_z_m`), `validation`,
+  `can_pose`, `point_cloud`.
 - `task.py` `expert()` reads `scene["diversity"]["graspgenx"]` and applies the
   geometry adjustment first (9 nominal phases, positions only), then
   `mimicgen.transform`, then `adatempo.retime`. `approach` SLERPs the TCP
