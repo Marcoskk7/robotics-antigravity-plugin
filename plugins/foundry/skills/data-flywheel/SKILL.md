@@ -194,6 +194,15 @@ objects before training:
   (target, primary occluder, worst camera, step, and phase) to decide whether
   to adjust camera placement, fix the trajectory, or reject the seed.
 
+## Demonstration diversity (optional)
+
+When collecting diverse manipulation demonstrations, compose with the
+[`diversity`](../diversity/SKILL.md) skill: seeded tempo, path and grasp-pose
+samplers, approach-axis grasp depth seating (`scripts/grasp_seating.py`,
+orientation unchanged, bilateral closing probe), and a mandatory unedited
+full-batch `collect_dataset` + `verify_dataset_replay` after the final expert
+is fixed.
+
 ## Conventions that matter
 
 - **Datasets never contain task labels.** No `success` / `failure` / `reward`

@@ -10,15 +10,25 @@ in ``experiments/diversity-ablation-20261227/graspgenx_probe/REPORT.md``:
 2. Call GraspGenX once (``num_grasps`` candidates; the server is stochastic and
    ``topk_num_grasps < 64`` is buggy, so we always request the full list) and
    convert gripper-base poses to TCP poses with the 0.145 m offset.
-3. Filter: confidence >= ``min_confidence`` -> pose geometry (pitch, toward,
-   radial, |zrel|, |closing_x_z|) -> grasp IK path (home -> pregrasp with
-   SLERP -> descend, 10 + 5 waypoints) -> gripper/robot clearance at pregrasp
-   and grasp -> place path IK (vertical lift 0.10 m -> transfer -> lower) and
-   place clearance.
+3. Filter: confidence >= ``min_confidence``, then walk the survivors in a
+   seeded random order.  Each candidate is first depth-seated with
+   ``grasp_seating.seat_and_filter_grasps`` (orientation unchanged; advanced
+   along its approach axis toward the can COM, then a bilateral finger
+   closing probe rejects shallow/one-sided/colliding grasps), and the seated
+   pose goes through the grasp IK path (home -> pregrasp with SLERP ->
+   descend, 10 + 5 waypoints) -> gripper/robot clearance at pregrasp and
+   grasp -> place path IK (vertical lift 0.10 m -> transfer -> lower) and
+   place clearance.  No hand-tuned pitch/radial/height thresholds.
 4. Stop validating once enough candidates passed (``TARGET_VALIDATED``) and
    pick one deterministically from the passing pool with
    ``np.random.default_rng([seed, attempt, TAG])``.  The server itself is not
-   reproducible, so the chosen pose is stored in the variant for replay/audit.
+   reproducible, so the chosen (seated) pose and the raw network pose are
+   stored in the variant for replay/audit.
+
+Top-up is off by default.  Only when the caller sets ``min_seated`` > 0 and
+fewer seated candidates pass, open-feasible but unseated raw poses (which
+skipped the closing probe) fill the pool up to ``min_seated``; they are marked
+``seating.mode == "topup_unseated"``.
 
 Errors (service unreachable, zero candidates, nothing executable) raise
 ``RuntimeError`` with funnel diagnostics instead of silently degrading.
@@ -26,7 +36,6 @@ Errors (service unreachable, zero candidates, nothing executable) raise
 
 from __future__ import annotations
 
-import json
 import math
 import sys
 from collections import Counter
@@ -44,6 +53,7 @@ for _relative in ("diversity/scripts", "airbot-play-g2/scripts", "data-flywheel/
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+import grasp_seating  # noqa: E402
 import graspgenx  # noqa: E402
 
 TAG = 0x672C  # sub-RNG tag for candidate ordering/selection
@@ -56,10 +66,7 @@ APPROACH_WAYPOINTS = 10
 DESCEND_WAYPOINTS = 5
 PLACE_WAYPOINTS = 10
 CLEARANCE_CAP_M = 0.05
-# Probe conclusion: same magnitude/handedness-friendly limit on the world-z
-# component of the closing axis (|closing_x_z| <= 0.5) kept every executable
-# candidate and rejected sideways/inverted fingers.
-MAX_ABS_CLOSING_X_Z = 0.5
+CAN_BODY = "asset/can"
 # Static base/mount plate overlaps the table by this much in the MJCF; used as
 # the lower bound for non-gripper robot geoms against the table (probe value).
 BASE_MIN_TABLE_CLEARANCE_M = -0.037518729258249756
@@ -69,46 +76,24 @@ GEOM_TOL_M = 1e-3
 TARGET_VALIDATED = 12
 VISUAL_MESH = Path("meshes") / "can_visual.obj"
 
-# Adaptive mode for arbitrary SimReady assets: scale can-tuned thresholds to the
-# asset bounding box, then relax in a ladder if nothing passes.
-ADAPTIVE_RADIAL_FACTOR = 0.5
-ADAPTIVE_ZREL_FACTOR = 0.5
-RELAXED_MIN_PITCH_DEG = 70.0
-RELAXED_MIN_TOWARD = 0.2
-RELAXED_THRESHOLD_SCALE = 1.3
-RELAXED_MIN_CONFIDENCE = 0.6
-MAX_ADAPTIVE_INFER_CALLS = 3
-ADAPTIVE_CONFIG_KEYS = (
-    "min_confidence",
-    "min_pitch_deg",
-    "min_toward",
-    "max_radial_m",
-    "max_abs_zrel_m",
-    "pregrasp_offset_m",
-)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "gripper_name": "airbot_g2",
     "num_grasps": 1000,
     "min_confidence": 0.7,
-    "min_pitch_deg": 80.0,
     "pregrasp_offset_m": 0.10,
-    "max_radial_m": 0.03,
-    "max_abs_zrel_m": 0.065,
-    "min_toward": 0.3,
     "min_clearance_m": 0.0,
     "ik_residual_max": 1e-3,
     "point_count": 3000,
+    # 0 = no top-up.  N > 0: if fewer than N seated candidates pass, fill the
+    # pool up to N with open-feasible unseated raw poses (marked in the variant).
+    "min_seated": 0,
 }
 
 _POSITIVE_INT_KEYS = ("num_grasps", "point_count")
 _FLOAT_KEYS = (
     "min_confidence",
-    "min_pitch_deg",
     "pregrasp_offset_m",
-    "max_radial_m",
-    "max_abs_zrel_m",
-    "min_toward",
     "min_clearance_m",
     "ik_residual_max",
 )
@@ -134,6 +119,12 @@ def _normalise_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
         if int(value) <= 0:
             raise ValueError(f"{key} must be > 0, got {value}")
         merged[key] = int(value)
+    min_seated = merged["min_seated"]
+    if isinstance(min_seated, (bool, np.bool_)) or not isinstance(min_seated, (int, np.integer)):
+        raise ValueError(f"min_seated must be an integer, got {min_seated!r}")
+    if int(min_seated) < 0:
+        raise ValueError(f"min_seated must be >= 0, got {min_seated}")
+    merged["min_seated"] = int(min_seated)
     for key in _FLOAT_KEYS:
         value = merged[key]
         if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
@@ -144,8 +135,6 @@ def _normalise_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
         merged[key] = number
     if merged["pregrasp_offset_m"] < 0.0:
         raise ValueError("pregrasp_offset_m must be non-negative")
-    if merged["max_radial_m"] < 0.0 or merged["max_abs_zrel_m"] < 0.0:
-        raise ValueError("max_radial_m and max_abs_zrel_m must be non-negative")
     if merged["ik_residual_max"] <= 0.0:
         raise ValueError("ik_residual_max must be positive")
     return merged
@@ -334,6 +323,53 @@ def _validate_candidate(
     )
 
 
+def _seat_one(
+    model: Any, data: Any, robot: Any, pose: np.ndarray, confidence: float
+) -> tuple[tuple[np.ndarray, dict[str, Any]] | None, str]:
+    """Depth-seat one raw TCP pose; return ``((tcp, seating), "")`` or ``(None, reason)``.
+
+    Reasons are ``base:<why>`` (no open-gripper IK/collision-free pose at all)
+    or ``seat:<why>`` (open-feasible, but seating/closing probe rejected it).
+    No top-up inside ``grasp_seating``: the caller decides that explicitly.
+    """
+    result = grasp_seating.seat_and_filter_grasps(
+        model,
+        data,
+        robot,
+        CAN_BODY,
+        np.asarray(pose, dtype=np.float64)[None],
+        np.array([float(confidence)]),
+        cap=1,
+        min_survivors_before_topup=0,
+    )
+    if len(result.poses) == 0:
+        reasons = sorted(result.rejected_counts) or ["base:invalid"]
+        return None, reasons[0]
+    seating = {
+        "mode": "seated",
+        "delta_m": float(result.seat_deltas_m[0]),
+        "pad_z_m": float(result.pad_z_m[0]),
+    }
+    return (np.asarray(result.poses[0], dtype=np.float64), seating), ""
+
+
+def _pool_entry(
+    candidate: int,
+    tcp: np.ndarray,
+    poses: np.ndarray,
+    confidences: np.ndarray,
+    validation: Mapping[str, float],
+    seating: Mapping[str, Any],
+) -> dict[str, Any]:
+    return {
+        "index": int(candidate),
+        "tcp": tcp,
+        "confidence": float(confidences[candidate]),
+        "validation": dict(validation),
+        "seating": dict(seating),
+    }
+
+
 def make_sampler(asset_dir: Path):
     """Return a ``wrap_task`` external sampler bound to ``asset_dir``.
 
@@ -409,37 +445,24 @@ def make_sampler(asset_dir: Path):
             raise RuntimeError("GraspGenX returned no grasp candidates")
 
         conf_mask = confidences >= float(cfg["min_confidence"])
-        features = graspgenx.pose_features(poses, can_pos, can_yaw)
-        pose_mask = conf_mask & graspgenx.pose_filter_mask(
-            features,
-            min_pitch_deg=cfg["min_pitch_deg"],
-            min_toward=cfg["min_toward"],
-            max_radial_m=cfg["max_radial_m"],
-            max_abs_zrel_m=cfg["max_abs_zrel_m"],
-            max_abs_closing_x_z=MAX_ABS_CLOSING_X_Z,
-        )
-        pose_indices = np.flatnonzero(pose_mask)
-        if len(pose_indices) == 0:
+        conf_indices = np.flatnonzero(conf_mask)
+        if len(conf_indices) == 0:
             raise RuntimeError(
-                "no GraspGenX candidate passed confidence/pose filters: "
-                f"K={len(poses)}, conf>={cfg['min_confidence']}: {int(conf_mask.sum())}, "
-                "pose_filtered=0"
+                "no GraspGenX candidate passed the confidence filter: "
+                f"K={len(poses)}, conf>={cfg['min_confidence']}: 0"
             )
 
         rng = np.random.default_rng([int(seed), int(attempt), TAG])
-        order = pose_indices[rng.permutation(len(pose_indices))]
+        order = conf_indices[rng.permutation(len(conf_indices))]
         ctx = model_context(model)
         q_home = data.qpos.copy()
         home_pos = data.site_xpos[robot.tcp].copy()
         home_rot = data.site_xmat[robot.tcp].reshape(3, 3).copy()
-        pool: list[dict[str, Any]] = []
-        rejections: Counter[str] = Counter()
-        n_checked = 0
-        for idx in order:
-            n_checked += 1
-            candidate = int(idx)
-            tcp = poses[candidate]
-            validation, reason = _validate_candidate(
+        min_seated = int(cfg["min_seated"])
+        target = max(TARGET_VALIDATED, min_seated)
+
+        def validate(tcp: np.ndarray) -> tuple[dict[str, float] | None, str]:
+            return _validate_candidate(
                 tcp,
                 model=model,
                 robot=robot,
@@ -451,25 +474,45 @@ def make_sampler(asset_dir: Path):
                 home_pos=home_pos,
                 home_rot=home_rot,
             )
+
+        pool: list[dict[str, Any]] = []
+        unseated: list[int] = []  # open-feasible but failed seating (top-up only)
+        rejections: Counter[str] = Counter()
+        n_checked = 0
+        for idx in order:
+            n_checked += 1
+            candidate = int(idx)
+            seated, reason = _seat_one(model, data, robot, poses[candidate], confidences[candidate])
+            if seated is None:
+                rejections[reason] += 1
+                if reason.startswith("seat:"):
+                    unseated.append(candidate)
+                continue
+            tcp, seating = seated
+            validation, reason = validate(tcp)
             if validation is None:
                 rejections[reason] += 1
                 continue
-            pool.append(
-                {
-                    "index": candidate,
-                    "tcp": tcp,
-                    "confidence": float(confidences[candidate]),
-                    "validation": validation,
-                }
-            )
-            if len(pool) >= TARGET_VALIDATED:
+            pool.append(_pool_entry(candidate, tcp, poses, confidences, validation, seating))
+            if len(pool) >= target:
                 break
+        n_seated = len(pool)
+        if len(pool) < min_seated:
+            for candidate in unseated:
+                tcp = np.asarray(poses[candidate], dtype=np.float64)
+                validation, reason = validate(tcp)
+                if validation is None:
+                    rejections["topup:" + reason] += 1
+                    continue
+                seating = {"mode": "topup_unseated", "delta_m": 0.0, "pad_z_m": None}
+                pool.append(_pool_entry(candidate, tcp, poses, confidences, validation, seating))
+                if len(pool) >= min_seated:
+                    break
         if not pool:
             raise RuntimeError(
-                "no GraspGenX candidate passed IK/clearance validation: "
-                f"K={len(poses)}, conf>={cfg['min_confidence']}: {int(conf_mask.sum())}, "
-                f"pose_filtered={len(pose_indices)}, checked={n_checked}, "
-                f"rejections={dict(sorted(rejections.items()))}"
+                "no GraspGenX candidate passed seating/IK/clearance validation: "
+                f"K={len(poses)}, conf>={cfg['min_confidence']}: {len(conf_indices)}, "
+                f"checked={n_checked}, rejections={dict(sorted(rejections.items()))}"
             )
 
         pick = int(rng.integers(len(pool)))
@@ -478,33 +521,29 @@ def make_sampler(asset_dir: Path):
         tcp = np.asarray(chosen["tcp"], dtype=np.float64)
         approach = tcp[:3, 2] / np.linalg.norm(tcp[:3, 2])
         pregrasp = tcp[:3, 3] - float(cfg["pregrasp_offset_m"]) * approach
-        pitch = float(features["pitch_deg"][candidate])
         return {
             "kind": "graspgenx",
             "tcp_pose": tcp.tolist(),
+            "raw_tcp_pose": np.asarray(poses[candidate], dtype=np.float64).tolist(),
             "approach": approach.tolist(),
             "confidence": float(chosen["confidence"]),
-            "pitch_deg": pitch,
+            # Audit only (90 = top-down, 0 = side); not used as a filter.
+            "pitch_deg": float(np.degrees(np.arcsin(np.clip(-approach[2], -1.0, 1.0)))),
             "pregrasp_offset_m": float(cfg["pregrasp_offset_m"]),
             "tcp_position_m": tcp[:3, 3].tolist(),
             "pregrasp_position_m": pregrasp.tolist(),
             "candidate_index": int(candidate),
             "candidate_rank": int(pick),
             "n_candidates": int(len(poses)),
-            "n_above_confidence": int(conf_mask.sum()),
-            "n_pose_filtered": int(len(pose_indices)),
+            "n_above_confidence": int(len(conf_indices)),
             "n_checked": int(n_checked),
             "n_validated": int(len(pool)),
+            "n_seated": int(n_seated),
+            "n_topup": int(len(pool) - n_seated),
+            "min_seated": min_seated,
             "pool_size": int(len(pool)),
             "rejections": {str(k): int(v) for k, v in sorted(rejections.items())},
-            "features": {
-                "toward": float(features["toward"][candidate]),
-                "radial_m": float(features["radial_m"][candidate]),
-                "zrel_m": float(features["zrel_m"][candidate]),
-                "closing_x_z": float(features["closing_x_z"][candidate]),
-                "approach_z": float(features["approach_z"][candidate]),
-                "azimuth_approach_deg": float(features["azimuth_approach_deg"][candidate]),
-            },
+            "seating": dict(chosen["seating"]),
             "validation": dict(chosen["validation"]),
             "can_pose": {"pos": can_pos.tolist(), "yaw_rad": can_yaw},
             "point_cloud": {"n_points": int(len(local_pc)), "mesh": str(VISUAL_MESH)},
@@ -513,120 +552,3 @@ def make_sampler(asset_dir: Path):
     sampler.asset_dir = asset_dir  # type: ignore[attr-defined]
     return sampler
 
-
-def _asset_bbox_size_m(properties: Mapping[str, Any] | None, asset_dir: Path) -> tuple[float, float, float]:
-    if properties is None:
-        props_path = Path(asset_dir) / "properties.json"
-        if not props_path.is_file():
-            raise FileNotFoundError(f"properties.json not found: {props_path}")
-        properties = json.loads(props_path.read_text())
-    if not isinstance(properties, Mapping):
-        raise TypeError(f"properties must be a mapping, got {type(properties).__name__}")
-    bbox = properties.get("bbox_size_m")
-    if isinstance(bbox, (str, bytes)) or not isinstance(bbox, (list, tuple)) or len(bbox) != 3:
-        raise ValueError(f"properties bbox_size_m must be a 3-vector, got {bbox!r}")
-    values: list[float] = []
-    for value in bbox:
-        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
-            raise ValueError(f"properties bbox_size_m entries must be numbers, got {bbox!r}")
-        number = float(value)
-        if not math.isfinite(number) or number <= 0.0:
-            raise ValueError(f"properties bbox_size_m entries must be positive, got {bbox!r}")
-        values.append(number)
-    return values[0], values[1], values[2]
-
-
-def adaptive_base_config(
-    asset_dir: Path,
-    properties: Mapping[str, Any] | None = None,
-    config: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Scale can-tuned thresholds to an arbitrary asset's bounding box.
-
-    ``max_radial_m = max(cfg, 0.5 * max(bbox_x, bbox_y))`` and
-    ``max_abs_zrel_m = max(cfg, 0.5 * bbox_z)``; for the reference can this
-    equals ``DEFAULT_CONFIG``.
-    """
-    cfg = _normalise_config(config)
-    bx, by, bz = _asset_bbox_size_m(properties, Path(asset_dir))
-    cfg["max_radial_m"] = max(cfg["max_radial_m"], ADAPTIVE_RADIAL_FACTOR * max(bx, by))
-    cfg["max_abs_zrel_m"] = max(cfg["max_abs_zrel_m"], ADAPTIVE_ZREL_FACTOR * bz)
-    return cfg
-
-
-def adaptive_config_ladder(
-    asset_dir: Path,
-    properties: Mapping[str, Any] | None = None,
-    config: Mapping[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Return up to three threshold configs: bbox-scaled, relaxed, relaxed+conf."""
-    base = adaptive_base_config(asset_dir, properties, config)
-    relaxed = dict(base)
-    relaxed["min_pitch_deg"] = min(base["min_pitch_deg"], RELAXED_MIN_PITCH_DEG)
-    relaxed["min_toward"] = min(base["min_toward"], RELAXED_MIN_TOWARD)
-    relaxed["max_radial_m"] = base["max_radial_m"] * RELAXED_THRESHOLD_SCALE
-    relaxed["max_abs_zrel_m"] = base["max_abs_zrel_m"] * RELAXED_THRESHOLD_SCALE
-    relaxed["min_confidence"] = base["min_confidence"]
-    widest = dict(relaxed)
-    widest["min_confidence"] = min(base["min_confidence"], RELAXED_MIN_CONFIDENCE)
-    return [base, relaxed, widest]
-
-
-def make_adaptive_sampler(
-    asset_dir: Path, properties: Mapping[str, Any] | None = None
-):
-    """Return a ``wrap_task`` external sampler with bbox scaling and fallback.
-
-    The first attempt uses the bbox-scaled thresholds (``adaptive_base_config``).
-    If no usable candidate comes back (no candidates, all filtered, or none
-    validated), up to two more infer calls walk ``adaptive_config_ladder``
-    (relaxed pitch/toward and radial/zrel x1.3, then also min_confidence 0.6).
-    The funnel, early stopping and candidate validation are the same as
-    ``make_sampler``; the threshold config and step finally used are recorded
-    in the variant as ``adaptive_config`` / ``adaptive_step`` / ``infer_calls``.
-    """
-    asset_dir = Path(asset_dir)
-    base_sampler = make_sampler(asset_dir)
-    stored_properties = properties
-    if stored_properties is None:
-        props_path = asset_dir / "properties.json"
-        if not props_path.is_file():
-            raise FileNotFoundError(f"properties.json not found: {props_path}")
-        stored_properties = json.loads(props_path.read_text())
-
-    def sampler(
-        model: Any,
-        data: Any,
-        robot: Any,
-        properties: Mapping[str, Any],
-        scene: Mapping[str, Any],
-        seed: int,
-        attempt: int,
-        config: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        props = properties if properties is not None else stored_properties
-        ladder = adaptive_config_ladder(asset_dir, props, config)[:MAX_ADAPTIVE_INFER_CALLS]
-        errors: list[str] = []
-        for step, cfg in enumerate(ladder):
-            try:
-                variant = base_sampler(
-                    model, data, robot, properties, scene, seed, attempt, cfg
-                )
-            except RuntimeError as exc:
-                if "service is unavailable" in str(exc):
-                    raise
-                errors.append(f"step {step}: {exc}")
-                continue
-            result = dict(variant)
-            result["adaptive_config"] = {key: cfg[key] for key in ADAPTIVE_CONFIG_KEYS}
-            result["adaptive_step"] = int(step)
-            result["infer_calls"] = int(step + 1)
-            return result
-        raise RuntimeError(
-            f"adaptive GraspGenX sampler failed after {len(ladder)} infer calls: "
-            + "; ".join(errors)
-        )
-
-    sampler.asset_dir = asset_dir  # type: ignore[attr-defined]
-    sampler.adaptive = True  # type: ignore[attr-defined]
-    return sampler
