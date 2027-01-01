@@ -1,0 +1,12 @@
+{
+  "sources": [
+    {"id":"demo1","url":"https://example.org/open","features":["jaw"]},
+    {"id":"demo2","url":"https://example.org/ring","features":["ring"]},
+    {"id":"demo3","url":"https://example.org/adjustable","features":["adjustable"]}
+  ],
+  "features": {
+    "jaw":{"parameter":"style","equals":"open_jaw"},
+    "ring":{"part":"ring"},
+    "adjustable":{"part":"adjuster","supported":false}
+  }
+}
