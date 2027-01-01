@@ -290,13 +290,17 @@ def test_arm_specs_are_accepted_by_diversity_wrap_task(can_task):
         expert=lambda *args: iter(()),
         state=lambda *args: {},
     )
-    assert diversity.wrap_task(dummy, None, attempt=0) is dummy
+    assert diversity.wrap_task(dummy, {"appearance": None}, attempt=0) is dummy
+    _, default_scene = diversity.wrap_task(dummy, None, attempt=0).initialize(
+        None, None, None, 123
+    )
+    assert set(default_scene["diversity"]) == {"appearance"}
     specs = da.build_arm_specs(can_task, ["adatempo", "mimicgen", "both"])
     for arm in ("adatempo", "mimicgen", "both"):
         wrapped = diversity.wrap_task(dummy, specs[arm], attempt=0)
         _, scene = wrapped.initialize(None, None, None, 123)
         variant = scene["diversity"]
-        assert set(variant) == set(specs[arm])
+        assert set(variant) == set(specs[arm]) | {"appearance"}
         for modality, node in variant.items():
             assert node["kind"] == modality
         _, scene_again = wrapped.initialize(None, None, None, 123)

@@ -1,0 +1,26 @@
+{
+  "asset": "hdri",
+  "source": "Poly Haven (https://polyhaven.com/hdris) 1k .hdr equirectangular environments",
+  "license": "CC0-1.0 (public domain dedication)",
+  "note": "Downloaded 2026-12-31 for the render-compare experiment and moved here 2027-01-01; full-resolution originals are on polyhaven.com. Rotation/exposure/strength ranges are calibrated in diversity/references/hdri.md.",
+  "pages": {
+    "aerodynamics_workshop_1k.hdr": "https://polyhaven.com/a/aerodynamics_workshop",
+    "christmas_photo_studio_07_1k.hdr": "https://polyhaven.com/a/christmas_photo_studio_07",
+    "empty_warehouse_01_1k.hdr": "https://polyhaven.com/a/empty_warehouse_01",
+    "kiara_interior_1k.hdr": "https://polyhaven.com/a/kiara_interior",
+    "poly_haven_studio_1k.hdr": "https://polyhaven.com/a/poly_haven_studio",
+    "small_workshop_1k.hdr": "https://polyhaven.com/a/small_workshop",
+    "university_workshop_1k.hdr": "https://polyhaven.com/a/university_workshop",
+    "vintage_measuring_lab_1k.hdr": "https://polyhaven.com/a/vintage_measuring_lab"
+  },
+  "files": {
+    "aerodynamics_workshop_1k.hdr": "a023beb0e6c4835c39fd5b6a6b0617abeac29c6cc7a9831037d79a5ee98dab92",
+    "christmas_photo_studio_07_1k.hdr": "bac0e7652c12d9a7ca6c3b823900fc328520daff3dd3fe4921a895357f641366",
+    "empty_warehouse_01_1k.hdr": "9b3d611cadc32c3a0c7e084ce5611c0650293881c4a041e7fa13748fe0dc6451",
+    "kiara_interior_1k.hdr": "a69194688252075bbbb346036c2c67b0251bedfddddf4df0541efe1d70417023",
+    "poly_haven_studio_1k.hdr": "dfc8505761018d644997a803f332339328af2b53e82023fb3bec37cefdf43b83",
+    "small_workshop_1k.hdr": "6693c278f2904a3f450ee431725c605c05d575670307da187cd825e21c13e4c0",
+    "university_workshop_1k.hdr": "a125ada38fc602025326f29b68df09531bb16f899f1973b03d9ac5ac98142548",
+    "vintage_measuring_lab_1k.hdr": "3dcc010490870b894d8140f72d0c3f7067183597723a00eae8fbc9a00fb8cc14"
+  }
+}

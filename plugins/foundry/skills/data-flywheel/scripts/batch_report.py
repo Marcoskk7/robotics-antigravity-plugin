@@ -1,8 +1,8 @@
 """Task-agnostic one-page batch report: keyframe mosaic, headline numbers, failure taxonomy.
 
-Keyframes are rendered with MuJoCo offscreen rendering (``mujoco.Renderer``)
-while *replaying* a trajectory, so an image can never show a state the episode
-did not reach:
+Keyframes are rendered with the pluggable frame renderers of ``renderers.py``
+(``auto``: mjrf, then blender, then mujoco) while *replaying* a trajectory, so
+an image can never show a state the episode did not reach:
 
 * HDF5 demos (``clean.hdf5``, ``failures.hdf5``) go through the shared
   ``replay.replay_demo``: it restores ``states[0]``, executes only the stored
@@ -35,6 +35,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from dataset import STATE_SPEC, read_demo, read_meta
 from evaluate import wilson
+from renderers import make_renderer
 from replay import control_substeps, replay_demo
 from task import Task
 
@@ -105,6 +106,8 @@ def replay_demo_frames(
     meta: Mapping[str, Any] | None = None,
     width: int = FRAME_WIDTH,
     height: int = FRAME_HEIGHT,
+    renderer: str = "auto",
+    appearance: Any = "default",
 ) -> list[np.ndarray]:
     """Replay HDF5 demo ``name`` with ``replay.replay_demo`` and render state ``indices``.
 
@@ -118,12 +121,17 @@ def replay_demo_frames(
     wanted = _wanted(indices, len(demo["actions"]))
     vcam = _free_camera(camera)
     frames: dict[int, np.ndarray] = {}
-    with mujoco.Renderer(model, height=height, width=width) as renderer:
+    renderer_obj = make_renderer(model, (), height, width, renderer=renderer, appearance=appearance)
+    try:
 
         def render(model_: Any, data: Any, step: int) -> None:
             if step in wanted:
-                renderer.update_scene(data, camera=vcam)
-                frames[step] = renderer.render().copy()
+                renderer_obj.update_scene(data, camera=vcam)
+                frames[step] = np.asarray(renderer_obj.render(), dtype=np.uint8).copy()
+
+        hook = getattr(renderer_obj, "begin_episode", None)
+        if callable(hook):
+            render.begin_episode = hook  # type: ignore[attr-defined]
 
         meta = meta if meta is not None else read_meta(path)
         replay_demo(task, build_result, demo, meta, render=render)
@@ -131,8 +139,12 @@ def replay_demo_frames(
             data = mujoco.MjData(model)
             mujoco.mj_setState(model, data, demo["final_state"], STATE_SPEC)
             mujoco.mj_forward(model, data)
-            renderer.update_scene(data, camera=vcam)
-            frames[len(demo["actions"])] = renderer.render().copy()
+            renderer_obj.update_scene(data, camera=vcam)
+            frames[len(demo["actions"])] = np.asarray(renderer_obj.render(), dtype=np.uint8).copy()
+    finally:
+        close = getattr(renderer_obj, "close", None)
+        if callable(close):
+            close()
     return [frames[i] for i in wanted]
 
 
@@ -146,6 +158,8 @@ def replay_frames(
     width: int = FRAME_WIDTH,
     height: int = FRAME_HEIGHT,
     threshold: float = REPLAY_THRESHOLD,
+    renderer: str = "auto",
+    appearance: Any = "default",
 ) -> list[np.ndarray]:
     """Replay rollout ``arrays['ctrl']`` and render RGB frames at state ``indices``.
 
@@ -163,7 +177,8 @@ def replay_frames(
     mujoco.mj_forward(model, data)
     vcam = _free_camera(camera)
     frames: dict[int, np.ndarray] = {}
-    with mujoco.Renderer(model, height=height, width=width) as renderer:
+    renderer_obj = make_renderer(model, (), height, width, renderer=renderer, appearance=appearance)
+    try:
         for index in range(wanted[-1] + 1):
             if index > 0:
                 data.ctrl[:] = ctrl[index - 1]
@@ -177,8 +192,12 @@ def replay_frames(
                 raise RuntimeError(
                     f"replay diverged from recorded qpos at state {index}: {error:.3e}"
                 )
-            renderer.update_scene(data, camera=vcam)
-            frames[index] = renderer.render().copy()
+            renderer_obj.update_scene(data, camera=vcam)
+            frames[index] = np.asarray(renderer_obj.render(), dtype=np.uint8).copy()
+    finally:
+        close = getattr(renderer_obj, "close", None)
+        if callable(close):
+            close()
     return [frames[i] for i in wanted]
 
 
@@ -231,6 +250,8 @@ def render_episode_row(
     keyframes: int,
     *,
     meta: Mapping[str, Any] | None = None,
+    renderer: str = "auto",
+    appearance: Any = "default",
 ) -> Image.Image:
     """Render one labelled keyframe row for an HDF5 demo or a rollout."""
     if (row.source is None) == (row.arrays is None):
@@ -240,10 +261,16 @@ def render_episode_row(
         path, name = row.source
         controls = int(read_demo(path, name)["num_samples"])
         indices = keyframe_indices(controls, keyframes)
-        frames = replay_demo_frames(task, build_result, path, name, indices, camera, meta=meta)
+        frames = replay_demo_frames(
+            task, build_result, path, name, indices, camera, meta=meta,
+            renderer=renderer, appearance=appearance,
+        )
     else:
         indices = keyframe_indices(len(row.arrays["ctrl"]), keyframes)
-        frames = replay_frames(build_result[0], row.arrays, control_dt, indices, camera)
+        frames = replay_frames(
+            build_result[0], row.arrays, control_dt, indices, camera,
+            renderer=renderer, appearance=appearance,
+        )
     captions = [f"t={index * control_dt:.1f}s" for index in indices]
     return labelled_row(row.label, frames, captions)
 

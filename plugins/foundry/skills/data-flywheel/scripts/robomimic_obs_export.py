@@ -77,10 +77,13 @@ def export_robomimic_obs(
     cameras: Sequence[str] | None = None,
     image_size: tuple[int, int] = DEFAULT_IMAGE_SIZE,
     include_next_obs: bool = False,
+    renderer: str = "auto",
 ) -> dict[str, Any]:
     """Write a robomimic observation dataset for ``path`` to ``output`` (new file).
 
     ``include_next_obs`` is only supported with the default ``obs_fn``.
+    ``renderer`` selects the image backend (``"auto"``: mjrf, then blender,
+    then mujoco; see ``renderers.py``).
     """
     path, output = Path(path), Path(output)
     if include_next_obs and obs_fn is not generic_state_obs:
@@ -94,7 +97,7 @@ def export_robomimic_obs(
     build_result = build_result or task.build()
     cameras = tuple(task.cameras if cameras is None else cameras)
     model = build_result[0]
-    recorder = CameraRecorder(model, cameras, *image_size) if cameras else None
+    recorder = CameraRecorder(model, cameras, *image_size, renderer=renderer) if cameras else None
     cam_info = camera_info(model, cameras, *image_size) if cameras else {}
     output.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -128,6 +131,7 @@ def export_robomimic_obs(
                 "filter_key": filter_key,
                 "obs_keys": sorted(obs),
                 "image_size": list(image_size),
+                "renderer": recorder.renderer_name if recorder else None,
                 "replay": "dynamics replay with per-step integration-state check",
             }
             data.attrs["foundry_export"] = json.dumps(provenance)

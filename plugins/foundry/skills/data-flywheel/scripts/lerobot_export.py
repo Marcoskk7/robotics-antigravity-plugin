@@ -182,11 +182,15 @@ def export_lerobot(
     image_size: tuple[int, int] = DEFAULT_IMAGE_SIZE,
     repo_id: str = DEFAULT_REPO_ID,
     robot_type: str | None = None,
+    renderer: str = "auto",
 ) -> dict[str, Any]:
     """Export ``path`` (one HDF5 dataset) to a LeRobot v3.0 folder at ``output``.
 
     ``cameras=None`` uses ``task.cameras``; ``cameras=()`` exports state/action
-    only. Returns the provenance dict written to ``meta/foundry_manifest.json``.
+    only. ``renderer`` selects the image backend: ``"auto"`` (default: mjrf,
+    then blender, then mujoco), ``"mjrf"``, ``"blender"`` or ``"mujoco"``; see
+    ``renderers.py``. Returns the provenance dict written to
+    ``meta/foundry_manifest.json``.
     """
     path, output = Path(path), Path(output)
     if output.exists():
@@ -203,7 +207,7 @@ def export_lerobot(
     build_result = build_result or task.build()
     cameras = tuple(task.cameras if cameras is None else cameras)
     model = build_result[0]
-    recorder = CameraRecorder(model, cameras, *image_size) if cameras else None
+    recorder = CameraRecorder(model, cameras, *image_size, renderer=renderer) if cameras else None
     dataset = None
     episodes: list[dict[str, Any]] = []
     try:
@@ -257,6 +261,7 @@ def export_lerobot(
         "robot_type": robot_type,
         "features": features,
         "cameras": camera_info(model, cameras, *image_size) if cameras else {},
+        "renderer": recorder.renderer_name if recorder else None,
         "total_episodes": len(episodes),
         "total_frames": sum(item["frames"] for item in episodes),
         "episodes": episodes,

@@ -15,8 +15,16 @@ export_lerobot(
     filter_key=None, action_label=None,           # e.g. "subset25" / "noise30"
     cameras=None,                                 # None = task.cameras; () = no video
     image_size=(224, 224), robot_type="airbot_play_g2",
+    renderer="auto",                              # "auto" | "mjrf" | "blender" | "mujoco"
 )
 ```
+
+`renderer` chooses the image backend (`renderers.py`; `"auto"` tries mjrf,
+then blender, then mujoco). `"mjrf"` and `"blender"` apply the HDRI appearance
+sampled into `ep_meta["scene"]["diversity"]["appearance"]` (normally by the
+`diversity` skill) or the default preset when the demo has none; the classic
+`"mujoco"` backend ignores appearance. See
+[renderers.md](renderers.md).
 
 The door/can closed-loop runners expose this as `--export lerobot` (off by
 default; exports never change the closed-loop numbers).
@@ -36,7 +44,7 @@ partial output.
 | --- | --- | --- | --- | --- |
 | `obs_fn(arrays, meta)[t]` | `observation.state` | `(obs_dim,)` | `float32` | default `replay.generic_state_obs`: full `qpos[t]` + `qvel[t]` (task-agnostic); a task may pass its own (e.g. the 12-dim door observation) |
 | `act_fn(arrays, meta)[t]` | `action` | `(act_dim,)` | `float32` | default `replay.raw_actions`: raw executed `ctrl`, not normalized; `action_label="noise30"` swaps in `action_labels/noise30` |
-| rendered camera `<cam>` | `observation.images.<cam>` | `(H, W, 3)` | `video` | MP4 via LeRobot's video writer; default cameras = `Task.cameras` (door/can: `scene_cam`, `wrist_cam`), 224×224 |
+| rendered camera `<cam>` | `observation.images.<cam>` | `(H, W, 3)` | `video` | MP4 via LeRobot's video writer; default cameras = `Task.cameras` (door/can: `scene_cam`, `wrist_cam`), 224×224; frames come from `renderer` (`"auto"` → mjrf → blender → mujoco) |
 | `foundry_meta.instruction` | frame `task` / `task_index` | string / `int` | — | natural-language instruction, stored in `meta/tasks.parquet` |
 | `foundry_meta.control_dt_s` | `info.json: fps` | scalar | `int` | `1 / control_dt_s` must be a positive integer (0.02 s → 50) |
 | demo order (`list_demos`, optional `filter_key`) | `episode_index` | — | — | demo `i` of the selection → `episode_index = i` |
@@ -72,6 +80,7 @@ action normalization is applied (downstream decides).
   "features": {"observation.state": {...}, "action": {...}, "observation.images.scene_cam": {...}},
   "cameras": {"scene_cam": {"height": 224, "width": 224, "fovy_deg": 50.0,
                             "intrinsics": [[...]], "parent_body": "world", ...}},
+  "renderer": "mjrf",
   "total_episodes": 200, "total_frames": 112000,
   "episodes": [{"episode_index": 0, "demo": "demo_0", "seed": 0, "frames": 560,
                 "instruction": "pull the door open by its handle"}],

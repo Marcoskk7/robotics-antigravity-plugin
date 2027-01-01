@@ -18,6 +18,7 @@ for path in (str(HERE), str(DATA_FLYWHEEL_SCRIPTS)):
         sys.path.insert(0, path)
 
 import adatempo
+import appearance
 import diversity
 import mimicgen
 from task import Task
@@ -72,11 +73,16 @@ def make_fake_task():
     )
 
 
-def test_wrap_task_empty_spec_returns_same_task():
+def test_wrap_task_appearance_is_on_by_default_and_opt_out_returns_same_task():
     task = make_fake_task()
-    assert diversity.wrap_task(task, None) is task
-    assert diversity.wrap_task(task, {}) is task
-    assert diversity.wrap_task(task, {"adatempo": None}) is task
+    for spec in (None, {}, {"adatempo": None}, {"appearance": True}):
+        wrapped = diversity.wrap_task(task, spec)
+        assert wrapped is not task
+        _, scene = wrapped.initialize(None, None, {}, 7)
+        assert scene[diversity.DIVERSITY_KEY] == {"appearance": appearance.sample(7, 0, {})}
+    assert diversity.wrap_task(task, {"appearance": None}) is task
+    assert diversity.wrap_task(task, {"appearance": False}) is task
+    assert diversity.wrap_task(task, {"appearance": None, "adatempo": None}) is task
     assert diversity.DIVERSITY_KEY == "diversity"
 
 
@@ -95,10 +101,17 @@ def test_wrap_task_injects_variant_without_mutating_scene():
     assert scene is not original_scene
     assert diversity.DIVERSITY_KEY not in original_scene
     assert scene[diversity.DIVERSITY_KEY] == {
-        "adatempo": adatempo.sample(7, 0, ADATEMPO_CONFIG)
+        "adatempo": adatempo.sample(7, 0, ADATEMPO_CONFIG),
+        "appearance": appearance.sample(7, 0, {}),
     }
     for key, value in original_scene.items():
         assert scene[key] == value
+
+    no_appearance = diversity.wrap_task(task, {"adatempo": ADATEMPO_CONFIG, "appearance": None})
+    _, scene_only_tempo = no_appearance.initialize(None, None, {}, 7)
+    assert scene_only_tempo[diversity.DIVERSITY_KEY] == {
+        "adatempo": adatempo.sample(7, 0, ADATEMPO_CONFIG)
+    }
 
 
 def test_wrap_task_deterministic_and_attempt_sensitive():
@@ -122,9 +135,10 @@ def test_wrap_task_both_modalities_are_independent_and_serializable():
     wrapped = diversity.wrap_task(task, both_spec, attempt=2)
     _, scene = wrapped.initialize(None, None, {}, 23)
     variant = scene[diversity.DIVERSITY_KEY]
-    assert set(variant) == {"adatempo", "mimicgen"}
+    assert set(variant) == {"adatempo", "mimicgen", "appearance"}
     assert variant["adatempo"] == adatempo.sample(23, 2, ADATEMPO_CONFIG)
     assert variant["mimicgen"] == mimicgen.sample(23, 2, MIMICGEN_CONFIG)
+    assert variant["appearance"] == appearance.sample(23, 2, {})
     assert json.loads(json.dumps(variant)) == variant
 
     single_ad = diversity.wrap_task(
@@ -134,7 +148,9 @@ def test_wrap_task_both_modalities_are_independent_and_serializable():
         task, {"mimicgen": MIMICGEN_CONFIG}, attempt=2
     ).initialize(None, None, {}, 23)[1][diversity.DIVERSITY_KEY]
     assert single_ad["adatempo"] == variant["adatempo"]
+    assert single_ad["appearance"] == variant["appearance"]
     assert single_mg["mimicgen"] == variant["mimicgen"]
+    assert single_mg["appearance"] == variant["appearance"]
     assert diversity.sample_variant(23, 2, both_spec) == variant
 
 
@@ -157,8 +173,12 @@ def test_wrap_task_graspgenx_requires_external_sampler():
     with pytest.raises(ValueError):
         diversity.wrap_task(task, {"graspgenx": {}}, external_samplers=[("graspgenx", lambda *a: {})])
     sampler = lambda *args: {"kind": "graspgenx"}  # noqa: E731
-    assert diversity.wrap_task(task, None, external_samplers={"graspgenx": sampler}) is task
-    assert diversity.wrap_task(task, {"graspgenx": None}, external_samplers={"graspgenx": sampler}) is task
+    assert diversity.wrap_task(
+        task, {"appearance": None}, external_samplers={"graspgenx": sampler}
+    ) is task
+    assert diversity.wrap_task(
+        task, {"graspgenx": None, "appearance": None}, external_samplers={"graspgenx": sampler}
+    ) is task
 
 
 def test_wrap_task_graspgenx_calls_sampler_after_base_initialize():
@@ -198,6 +218,7 @@ def test_wrap_task_graspgenx_calls_sampler_after_base_initialize():
     assert variants["graspgenx"] == variant
     assert variants["adatempo"] == adatempo.sample(23, 3, ADATEMPO_CONFIG)
     assert variants["mimicgen"] == mimicgen.sample(23, 3, MIMICGEN_CONFIG)
+    assert variants["appearance"] == appearance.sample(23, 3, {})
     assert json.loads(json.dumps(variants)) == variants
     _, original_scene = task.initialize(model, robot, props, 23)
     assert diversity.DIVERSITY_KEY not in original_scene
