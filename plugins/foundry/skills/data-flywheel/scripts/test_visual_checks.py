@@ -295,9 +295,12 @@ def test_replay_integration_and_compose_renders_zero_physics_mutation(tmp_path):
     assert summary["pass_rate"] == pytest.approx(0.5)
     assert summary["rejections"][0]["demo"] == "demo_1"
 
-    # 2. Combined RGB + visual tracker sharing a single Renderer during replay_file
-    recorder = CameraRecorder(built[0], ("front_cam",), 64, 64)
-    tracker = VisualValidityTracker(built[0], config, renderer=recorder.renderer)
+    # 2. Combined RGB + visual tracker sharing a single Renderer during replay_file.
+    # VisualValidityTracker uses MuJoCo's segmentation API, so the shared renderer
+    # is a classic mujoco.Renderer, passed to CameraRecorder as a duck-typed object.
+    shared_renderer = mujoco.Renderer(built[0], 64, 64)
+    recorder = CameraRecorder(built[0], ("front_cam",), 64, 64, renderer=shared_renderer)
+    tracker = VisualValidityTracker(built[0], config, renderer=shared_renderer)
     try:
         arrays, report, _ = replay_file(
             task,

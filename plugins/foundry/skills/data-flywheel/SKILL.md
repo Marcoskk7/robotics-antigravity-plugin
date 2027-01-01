@@ -55,21 +55,23 @@ gripper-frame conversion remain the task's responsibility.
 | --- | --- |
 | `scripts/task.py` | `Task` and `ExpertStep` dataclasses |
 | `scripts/dataset.py` | robomimic-layout HDF5 IO (`create_file`, `write_demo`, `read_meta`, `read_demo`, `list_demos`, filter keys, `action_labels`, `copy_demos`, `state_layout`, `assert_no_task_labels`, `write_json`) |
-| `scripts/replay.py` | The single replay implementation (`replay_demo`, `replay_file`, `verify_dataset_replay`, `integration_state`, `compose_renders`), task-agnostic `generic_state_obs`/`raw_actions`, `CameraRecorder`, `camera_info` |
+| `scripts/replay.py` | The single replay implementation (`replay_demo`, `replay_file`, `verify_dataset_replay`, `integration_state`, `compose_renders`), task-agnostic `generic_state_obs`/`raw_actions`, `CameraRecorder` (pluggable frame renderer + `begin_episode` hook), `camera_info` |
+| `scripts/renderers.py` | Pluggable frame renderers (`make_renderer`, `resolve`, `available`; `DEFAULT_ORDER=("mjrf","blender","mujoco")`), `MjrfRenderer` (Filament PBR + HDRI appearance), `BlenderRenderer` (Cycles), `MujocoRenderer`, HDRI decode/equirect→cubemap, `normalize_appearance`, `appearance_from_episode`; see `references/renderers.md` |
 | `scripts/collect.py` | `collect_episode`, `collect_dataset` (writes one HDF5 file; `instruction` required) |
 | `scripts/degrade.py` | `noisy_actions`, `write_noise_labels` (`action_labels/<name>`), `write_subset_mask` (`mask/<key>`), `mix_failed_dataset` (separate file) |
 | `scripts/frozen_judge.py` | Verify `FROZEN.sha256` and load the user-authored judge; re-verifies before every call |
 | `scripts/train_student.py` | `load_dataset` (replays demos; `filter_key`, `action_label`), `normalize`, `Student`, `train`, `save_checkpoint`; `TRAINING_METHODS` registry |
 | `scripts/evaluate.py` | `rollout` (closed-loop policy), `wilson`, `summarise` |
-| `scripts/batch_report.py` | One-page batch report: MuJoCo offscreen keyframe mosaic from replayed trajectories (`clean.hdf5` / `failures.hdf5` demos via `replay.py`, labels from `*.labels.json`), four headline numbers with Wilson 95% CIs, failure taxonomy with example keyframes (`scripts/test_batch_report.py`; Pillow; headless Linux needs `MUJOCO_GL=egl`) |
-| `scripts/lerobot_export.py` | Export one HDF5 file to local LeRobot `v3.0` (`observation.state`, `action`, `observation.images.<cam>` video, instruction as `task`, provenance + labels sidecars in `meta/`) |
-| `scripts/robomimic_obs_export.py` | robomimic `obs/` export with rendered cameras (pure-MuJoCo `dataset_states_to_obs.py`) |
+| `scripts/batch_report.py` | One-page batch report: keyframe mosaic rendered through `renderers.py` from replayed trajectories (`clean.hdf5` / `failures.hdf5` demos via `replay.py`, labels from `*.labels.json`), four headline numbers with Wilson 95% CIs, failure taxonomy with example keyframes (`scripts/test_batch_report.py`; Pillow) |
+| `scripts/lerobot_export.py` | Export one HDF5 file to local LeRobot `v3.0` (`observation.state`, `action`, `observation.images.<cam>` video, instruction as `task`, provenance + labels sidecars in `meta/`; `renderer="auto"`) |
+| `scripts/robomimic_obs_export.py` | robomimic `obs/` export with rendered cameras (pure-MuJoCo `dataset_states_to_obs.py`; `renderer="auto"`) |
 | `scripts/predicates.py` | Success-predicate implementations and `PREDICATES` registry (`contact` user-authored; other four agent-drafted pending user review); tests in `scripts/test_predicates.py` |
 | `scripts/physical_checks.py` | Task-agnostic physical admission checks: post-release settle (`release_settle`/`check_release_settle`), grasp hold (`hold_confirmed`/`contact_hold_confirmed`/`check_grasp_hold`/`check_contact_hold`), and handoff (`contact_released`/`check_contact_released`/`handoff_confirmed`); tests in `scripts/test_physical_checks.py` |
 | `scripts/visual_checks.py` | Optional replay-time visual validity checks using MuJoCo native segmentation (`visib_fract`) and lightweight `mj_ray` occluder classification (`VisualValidityTracker`, `evaluate_episode_visibility`, `verify_dataset_visibility`); tests in `scripts/test_visual_checks.py` |
 | `scripts/test_flywheel.py` | Toy pendulum task (`TOY_TASK`, reused by the other tests) + pipeline tests |
-| `scripts/test_replay.py`, `scripts/test_physical_checks.py`, `scripts/test_visual_checks.py`, `scripts/test_lerobot_export.py`, `scripts/test_robomimic_obs_export.py` | Replay, physical/visual admission, LeRobot (official loader) and robomimic-structure tests |
+| `scripts/test_replay.py`, `scripts/test_physical_checks.py`, `scripts/test_visual_checks.py`, `scripts/test_lerobot_export.py`, `scripts/test_robomimic_obs_export.py`, `scripts/test_renderers.py` | Replay, physical/visual admission, LeRobot (official loader), robomimic-structure and renderer tests |
 | `references/admission-checks.md` | Physical admission contracts, thresholds, field mapping, handoff recipe, failure policy |
+| `references/renderers.md` | Renderer interface/selection, mjrf/Blender/MuJoCo backends, appearance keys and HDRI handling |
 | `references/dataset-format.md` | `foundry.robomimic_hdf5.v1` schema, robomimic field mapping, replay contract |
 | `references/lerobot-format.md` | HDF5 ↔ LeRobot feature mapping, cameras, provenance, round trip |
 | `references/robomimic-export.md` | robomimic observation export and differences from `dataset_states_to_obs.py` |
@@ -194,14 +196,36 @@ objects before training:
   (target, primary occluder, worst camera, step, and phase) to decide whether
   to adjust camera placement, fix the trajectory, or reject the seed.
 
+## Renderers and appearance (rendered images)
+
+Every rendered camera image (LeRobot videos, robomimic `obs/*_image`, report
+keyframes) goes through `scripts/renderers.py`; pick the backend with
+`renderer="auto"` (default), `"mjrf"`, `"blender"` or `"mujoco"` on
+`export_lerobot`, `export_robomimic_obs` and `CameraRecorder`. `auto` tries
+mjrf (Filament PBR via `mujoco.mjrf`, needs `mujoco>=4.2`, ~2 ms/frame), then
+blender (Cycles via `bpy`, highest fidelity, seconds/frame), then the classic
+`mujoco.Renderer` (headless needs `MUJOCO_GL=egl`/`osmesa`). The resolved
+backend name is recorded as `"renderer"` in the export provenance.
+
+mjrf and blender light the scene from an HDRI environment and show it as the
+backdrop. The appearance is `ep_meta["scene"]["diversity"]["appearance"]`
+(normally sampled per episode by the `diversity` skill, which is on by
+default); episodes without it use the default preset (kiara interior HDRI,
+`DEFAULT_APPEARANCE`). Pass `appearance=None` to `CameraRecorder` to disable.
+HDRIs live in the repository-level `assets/hdri/` (Poly Haven CC0, SHA-256 in
+`assets/hdri/provenance.json`; `FOUNDRY_HDRI_DIR` overrides). See
+[`references/renderers.md`](references/renderers.md) for the interface,
+backend notes, appearance semantics and HDRI conversion.
+
 ## Demonstration diversity (optional)
 
 When collecting diverse manipulation demonstrations, compose with the
 [`diversity`](../diversity/SKILL.md) skill: seeded tempo, path and grasp-pose
 samplers, approach-axis grasp depth seating (`scripts/grasp_seating.py`,
-orientation unchanged, bilateral closing probe), and a mandatory unedited
-full-batch `collect_dataset` + `verify_dataset_replay` after the final expert
-is fixed.
+orientation unchanged, bilateral closing probe), HDRI appearance variation
+(on by default; consumed by the renderers, never by the expert), and a
+mandatory unedited full-batch `collect_dataset` + `verify_dataset_replay`
+after the final expert is fixed.
 
 ## Conventions that matter
 
@@ -230,9 +254,13 @@ is fixed.
 ```bash
 python -m pytest -q scripts/test_flywheel.py scripts/test_replay.py \
     scripts/test_physical_checks.py scripts/test_robomimic_obs_export.py \
-    scripts/test_lerobot_export.py
+    scripts/test_lerobot_export.py scripts/test_renderers.py
 ```
 
-Requirements: `mujoco==4.1.0`, `h5py`, `numpy`, `torch`; the LeRobot exporter
-and its test also need `lerobot[dataset]==0.7.1`. The toy pendulum task in
-`scripts/test_flywheel.py` exercises every module without external assets.
+Requirements: `mujoco>=4.1.0` (classic renderer; `mjrf` needs `mujoco>=4.2`,
+which bundles Filament), `h5py`, `numpy`, `torch`; the LeRobot exporter and
+its test also need `lerobot[dataset]==0.7.1`. `BlenderRenderer` needs the
+optional `bpy` package (only exercised when installed; `test_renderers.py`
+skips absence). The toy pendulum task in `scripts/test_flywheel.py` exercises
+every module without external assets; HDRI appearance tests use the
+repository `assets/hdri` files.

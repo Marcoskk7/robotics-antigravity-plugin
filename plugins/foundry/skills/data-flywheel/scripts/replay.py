@@ -33,7 +33,11 @@ RenderFn = Callable[[Any, Any, int], None]
 
 
 def compose_renders(*callbacks: RenderFn | None) -> RenderFn | None:
-    """Combine multiple replay ``render(model, data, step)`` callbacks in order."""
+    """Combine multiple replay ``render(model, data, step)`` callbacks in order.
+
+    ``begin_episode(ep_meta)`` (renderer appearance hook) is forwarded to every
+    callback that defines it.
+    """
     active = tuple(cb for cb in callbacks if cb is not None)
     if not active:
         return None
@@ -44,6 +48,13 @@ def compose_renders(*callbacks: RenderFn | None) -> RenderFn | None:
         for cb in active:
             cb(model, data, step)
 
+    def _begin_episode(ep_meta: Mapping[str, Any]) -> None:
+        for cb in active:
+            hook = getattr(cb, "begin_episode", None)
+            if callable(hook):
+                hook(ep_meta)
+
+    _combined.begin_episode = _begin_episode  # type: ignore[attr-defined]
     return _combined
 
 
@@ -224,6 +235,10 @@ def replay_demo(
     if executed.shape != (len(states), model.nu):
         raise ReplayError(f"action_shape_mismatch: {executed.shape}")
     ep_meta = demo["ep_meta"]
+    if render is not None:
+        hook = getattr(render, "begin_episode", None)
+        if callable(hook):
+            hook(ep_meta)
     data = mujoco.MjData(model)
     mujoco.mj_setState(model, data, states[0], STATE_SPEC)
     mujoco.mj_forward(model, data)
@@ -342,29 +357,53 @@ def raw_actions(arrays: Mapping[str, np.ndarray], meta: Mapping[str, Any]) -> np
 class CameraRecorder:
     """Render callback for :func:`replay_demo` collecting ``uint8 (N, H, W, 3)`` frames.
 
-    Raises instead of skipping when a camera is missing or rendering fails
-    (headless servers need ``MUJOCO_GL=egl`` or ``osmesa``).
+    Frames come from :func:`renderers.make_renderer` (``renderer="auto"``:
+    mjrf, then blender, then mujoco) or from a caller-supplied duck-typed
+    renderer object.  ``begin_episode(ep_meta)`` forwards the demo's metadata so
+    renderers can apply the episode's appearance.  Raises instead of skipping
+    when a camera is missing or rendering fails (headless servers need
+    ``MUJOCO_GL=egl`` or ``osmesa`` for the ``mujoco`` backend).
     """
 
-    def __init__(self, model: Any, cameras: Sequence[str], height: int = 224, width: int = 224):
+    def __init__(
+        self,
+        model: Any,
+        cameras: Sequence[str],
+        height: int = 224,
+        width: int = 224,
+        *,
+        renderer: Any = "auto",
+        appearance: Any = "default",
+        **options: Any,
+    ):
         if not cameras:
             raise ValueError("at least one camera is required")
         for name in cameras:
             if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, name) < 0:
                 raise ValueError(f"camera {name!r} not found in the model")
         self.cameras, self.height, self.width = tuple(cameras), int(height), int(width)
-        try:
-            self.renderer = mujoco.Renderer(model, self.height, self.width)
-        except Exception as exc:  # noqa: BLE001 - surface GL backend problems clearly
-            raise RuntimeError(
-                f"offscreen rendering failed ({exc}); set MUJOCO_GL=egl or osmesa on headless hosts"
-            ) from exc
+        if isinstance(renderer, str):
+            from renderers import make_renderer
+
+            self.renderer = make_renderer(
+                model, self.cameras, self.height, self.width,
+                renderer=renderer, appearance=appearance, **options,
+            )
+            self.renderer_name = getattr(self.renderer, "name", renderer)
+        else:
+            self.renderer = renderer
+            self.renderer_name = getattr(renderer, "name", type(renderer).__name__)
         self.frames: dict[str, list[np.ndarray]] = {name: [] for name in self.cameras}
+
+    def begin_episode(self, ep_meta: Mapping[str, Any]) -> None:
+        hook = getattr(self.renderer, "begin_episode", None)
+        if callable(hook):
+            hook(ep_meta)
 
     def __call__(self, model: Any, data: Any, step: int) -> None:
         for name in self.cameras:
             self.renderer.update_scene(data, camera=name)
-            self.frames[name].append(self.renderer.render().copy())
+            self.frames[name].append(np.asarray(self.renderer.render(), dtype=np.uint8).copy())
 
     def take(self) -> dict[str, np.ndarray]:
         """Return stacked frames and reset the buffers for the next demo."""
@@ -373,7 +412,9 @@ class CameraRecorder:
         return frames
 
     def close(self) -> None:
-        self.renderer.close()
+        close = getattr(self.renderer, "close", None)
+        if callable(close):
+            close()
 
 
 def camera_info(model: Any, cameras: Sequence[str], height: int, width: int) -> dict[str, Any]:

@@ -16,6 +16,7 @@ export_robomimic_obs(
     cameras=None,             # None = task.cameras; () = low-dim only
     image_size=(224, 224),
     include_next_obs=False,
+    renderer="auto",          # "auto" | "mjrf" | "blender" | "mujoco" (see renderers.md)
 )
 ```
 
@@ -25,7 +26,7 @@ The door/can runners expose it as `--export robomimic_obs` (off by default).
 
 | Path | Content |
 | --- | --- |
-| `data.attrs` | copied from the source (`total`, `env_args`, `foundry_*`) + `foundry_export` (source file, time, exporter, filter key, obs keys, image size) |
+| `data.attrs` | copied from the source (`total`, `env_args`, `foundry_*`) + `foundry_export` (source file, time, exporter, filter key, obs keys, image size, renderer) |
 | `data/demo_<i>` | same names as the source; `states`, `final_state`, `actions`, `action_labels/`, `expert/` and all attrs copied |
 | `demo/obs/state` | `obs_fn(arrays, meta)`; default full `qpos` + `qvel` before each action |
 | `demo/obs/<cam>_image` | `uint8 (N, H, W, 3)`, gzip; default `scene_cam_image` and `wrist_cam_image` at 224×224 |
@@ -53,5 +54,7 @@ outside `[-1, 1]`; that helper is not used by training.
 Two 224×224 cameras are about 150 KB per frame per camera before
 compression. A 200-demo door dataset (560 steps) is several GB even with
 gzip, and rendering takes roughly 3–4 s per demo, so the export is opt-in.
-Headless hosts need `MUJOCO_GL=egl` (or `osmesa`); rendering failures raise
-instead of silently dropping cameras.
+The default `renderer="auto"` uses mjrf (Filament, with the episode's HDRI
+appearance), then Blender Cycles, then the classic `mujoco.Renderer`; with the
+classic backend headless hosts need `MUJOCO_GL=egl` (or `osmesa`). Rendering
+failures raise instead of silently dropping cameras.
