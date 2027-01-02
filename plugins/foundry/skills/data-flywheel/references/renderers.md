@@ -60,7 +60,10 @@ Notes:
   Set `CYCLES_DEVICE=CUDA` (etc.) to force one; on lab30 OptiX fails with
   `OPTIX_ERROR_INTERNAL_COMPILER_ERROR`, so `CYCLES_DEVICE=CUDA` is the known
   working choice (the lab30 venv lives at
-  `/opt/data/private/isaaclab/render-backend`).
+  `/opt/data/private/isaaclab/render-backend`). Cycles runs with
+  `denoising_use_gpu=True` when a GPU device is active (CPU OIDN otherwise
+  dominates frame time: 1.9 s vs 0.20 s per 400×400 frame on lab30) and
+  `render.use_persistent_data=True`.
 - **`MjrfRenderer`** builds a `mujoco.mjrf` context/scene from the compiled
   model (`configure_from_model`, `ModelResources`/`ModelLights`/
   `ModelRenderables`, `geomgroup[3]=0` hides collision geoms) and renders with
