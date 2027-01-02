@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -481,5 +482,52 @@ def test_blender_renderer_renders_fixed_and_free_cameras():
         assert renderer._scene.view_settings.exposure == pytest.approx(0.0)
         environment = renderer._world.node_tree.nodes["Environment Texture"]
         assert "small_workshop_1k.hdr" in environment.image.filepath
+        assert renderer._scene.render.use_persistent_data is True
+        if renderer._scene.cycles.device == "GPU":
+            assert renderer._scene.cycles.denoising_use_gpu is True
     finally:
         renderer.close()
+
+
+# -- Blender mesh builders ----------------------------------------------------
+def test_cylinder_is_closed_with_end_caps():
+    pytest.importorskip("bpy")
+    bpy = renderers._bpy_modules()[0]
+    segments = 16
+    mesh = renderers._build_cylinder(bpy, 0.5, 0.25, segments)
+    # one side quad per segment plus two cap triangles per segment
+    assert len(mesh.polygons) == 3 * segments
+    edge_faces: dict[tuple[int, int], int] = {}
+    for poly in mesh.polygons:
+        for key in poly.edge_keys:
+            edge_faces[key] = edge_faces.get(key, 0) + 1
+    assert edge_faces and all(count == 2 for count in edge_faces.values())
+    zs = [v.co.z for v in mesh.vertices]
+    assert max(zs) == pytest.approx(0.25) and min(zs) == pytest.approx(-0.25)
+
+
+def test_mesh_geom_flips_v_for_every_corner(monkeypatch):
+    captured: dict[str, np.ndarray] = {}
+
+    def fake_mesh(bpy, name, verts, faces, uvs=None):
+        captured["uvs"] = uvs
+
+    monkeypatch.setattr(renderers, "_mesh_from_arrays", fake_mesh)
+    model = SimpleNamespace(
+        geom_dataid=np.array([0]),
+        mesh_vertadr=np.array([0]),
+        mesh_vertnum=np.array([3]),
+        mesh_vert=np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
+        mesh_faceadr=np.array([0]),
+        mesh_facenum=np.array([1]),
+        mesh_face=np.array([[0, 1, 2]]),
+        mesh_texcoordadr=np.array([0]),
+        mesh_texcoordnum=np.array([3]),
+        mesh_texcoord=np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]]),
+        mesh_facetexcoord=np.array([[0, 1, 2]]),
+    )
+    renderers._build_mesh_geom(object(), model, 0, flip_v=True)
+    assert np.allclose(captured["uvs"][..., 0], [0.1, 0.3, 0.5])
+    assert np.allclose(captured["uvs"][..., 1], [0.8, 0.6, 0.4])
+    renderers._build_mesh_geom(object(), model, 0, flip_v=False)
+    assert np.allclose(captured["uvs"][..., 1], [0.2, 0.4, 0.6])

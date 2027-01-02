@@ -620,7 +620,7 @@ def _build_mesh_geom(bpy: Any, model: Any, geom_id: int, flip_v: bool):
             face_tc = face_tc - tcadr
         uvs = texcoord[np.clip(face_tc, 0, tcnum - 1)].copy()
         if flip_v:
-            uvs[:, 1] = 1.0 - uvs[:, 1]
+            uvs[..., 1] = 1.0 - uvs[..., 1]
     return _mesh_from_arrays(bpy, f"mesh_{mid}", verts, faces, uvs)
 
 
@@ -686,7 +686,24 @@ def _lathe(bpy: Any, name: str, profile: Sequence[tuple[float, float]], segments
 
 
 def _build_cylinder(bpy: Any, radius: float, half_height: float, segments: int = 96):
-    return _lathe(bpy, "cylinder", [(radius, half_height), (radius, -half_height)], segments)
+    """Closed cylinder: side wall plus top/bottom caps (the lathe profile alone is hollow)."""
+    r, h = float(radius), float(half_height)
+    verts: list[list[float]] = []
+    for z in (-h, h):
+        for i in range(segments):
+            angle = 2.0 * math.pi * i / segments
+            verts.append([r * math.cos(angle), r * math.sin(angle), z])
+    verts += [[0.0, 0.0, -h], [0.0, 0.0, h]]
+    faces: list[list[int]] = []
+    for i in range(segments):
+        j = (i + 1) % segments
+        faces.append([i, j, segments + j, segments + i])
+        faces.append([2 * segments, j, i])
+        faces.append([2 * segments + 1, segments + i, segments + j])
+    mesh = bpy.data.meshes.new("cylinder")
+    mesh.from_pydata(verts, [], faces)
+    mesh.update()
+    return mesh
 
 
 def _build_sphere(bpy: Any, radius: float, segments: int = 48):
@@ -991,6 +1008,12 @@ class BlenderRenderer:
             scene.cycles.denoiser = "OPENIMAGEDENOISE"
         except Exception:  # noqa: BLE001
             pass
+        if scene.cycles.device == "GPU":
+            try:
+                scene.cycles.denoising_use_gpu = True
+            except Exception as exc:  # noqa: BLE001
+                print("cycles: GPU denoising not enabled:", exc)
+        scene.render.use_persistent_data = True
         scene.render.resolution_x = self._width
         scene.render.resolution_y = self._height
         scene.render.resolution_percentage = 100
