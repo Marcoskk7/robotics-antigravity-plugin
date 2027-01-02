@@ -1,0 +1,33 @@
+[project]
+name = "asset-loop"
+version = "0.1.0"
+description = "Multi-part procedural rigid assets and MuJoCo/OpenUSD validation"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = [
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "trimesh>=4.0",
+  "manifold3d>=3.0",
+  "Pillow>=10",
+]
+
+[project.optional-dependencies]
+cad = ["cadquery>=2.5,<2.8"]
+qc = ["python-fcl>=0.7"]
+mujoco = ["coacd>=1.0.14", "mujoco>=3.3,<4"]
+isaac_usd = ["coacd>=1.0.14", "usd-core>=24.5"]
+dual = ["asset-loop[mujoco,isaac_usd]"]
+
+[project.scripts]
+asset-loop = "asset_loop.cli:main"
+
+[build-system]
+requires = ["setuptools>=68,<76", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["asset_loop*"]
+
+[tool.setuptools.package-data]
+"asset_loop._articraft" = ["LICENSE"]

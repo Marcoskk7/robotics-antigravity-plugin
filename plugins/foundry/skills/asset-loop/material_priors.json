@@ -1,0 +1,20 @@
+[
+  {
+    "material": "borosilicate glass 7740",
+    "density_kg_m3": 2230,
+    "source": "https://www.corning.com/media/worldwide/csm/documents/Soda_Borosilicate_7740.pdf",
+    "scope": "Manufacturer nominal glass density"
+  },
+  {
+    "material": "polypropylene homopolymer",
+    "density_kg_m3": 900,
+    "source": "https://productsafety.lyondellbasell.com/directrequest?productguid=d651ee8e-24fe-46fb-a477-27e51dd6aa00&responsetypeguid=46d59436-1337-4083-ac94-e673e98a4f93&searchhistoryguid=75c9b23f-4c5b-4832-8009-8521a5b23b93&searchresultrank=4",
+    "scope": "Pro-fax 6331 typical density at 23 C"
+  },
+  {
+    "material": "304 stainless steel",
+    "density_kg_m3": 7900,
+    "source": "https://www.aperam.com/sites/default/files/documents/FT_304_en_web.pdf",
+    "scope": "Manufacturer density at 20 C"
+  }
+]
